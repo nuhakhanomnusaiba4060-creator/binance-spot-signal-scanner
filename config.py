@@ -13,7 +13,9 @@ class ConfigError(ValueError):
     """Raised when an environment setting is invalid."""
 
 
-DEFAULT_BINANCE_BASE_URL: Final[str] = "https://api.binance.com"
+DEFAULT_BINANCE_BASE_URL: Final[str] = (
+    "https://data-api.binance.vision"
+)
 DEFAULT_TIMEFRAMES: Final[tuple[str, ...]] = ("5m", "15m", "1h")
 
 VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset({
