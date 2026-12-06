@@ -7,6 +7,7 @@ import os
 import unittest
 
 from binance_client import BinanceClient
+from config import DEFAULT_BINANCE_BASE_URL
 from telegram_bot import TelegramBot
 
 
@@ -22,7 +23,7 @@ class BinanceLiveSmokeTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.client = BinanceClient(
-            base_url="https://api.binance.com",
+            base_url=DEFAULT_BINANCE_BASE_URL,
             timeout=10,
             max_retries=2,
         )
