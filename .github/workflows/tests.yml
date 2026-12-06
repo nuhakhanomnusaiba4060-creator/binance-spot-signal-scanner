@@ -11,6 +11,17 @@ on:
       - main
       - v4-balanced-development
   workflow_dispatch:
+    inputs:
+      run_live_api:
+        description: "Run live Binance Spot API smoke tests"
+        required: true
+        type: boolean
+        default: false
+      send_telegram:
+        description: "Send one Telegram smoke-test message"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,5 +51,19 @@ jobs:
       - name: Compile Python files
         run: python -m compileall -q .
 
-      - name: Run test suite
+      - name: Run standard test suite
         run: python -m pytest -q
+
+      - name: Run Binance live smoke tests
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_api }}
+        env:
+          RUN_LIVE_API_TESTS: "1"
+        run: python -m pytest -q test_live_services.py -k BinanceLiveSmokeTests
+
+      - name: Run Telegram delivery smoke test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.send_telegram }}
+        env:
+          SEND_TELEGRAM_SMOKE_TEST: "1"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m pytest -q test_live_services.py -k TelegramLiveSmokeTests
