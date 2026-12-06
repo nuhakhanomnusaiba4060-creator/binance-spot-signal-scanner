@@ -12,7 +12,7 @@ class IndicatorError(ValueError):
 
 
 def validate_ohlcv(data: pd.DataFrame) -> None:
-    """Validate required OHLCV columns."""
+    """Validate and check required OHLCV columns."""
 
     required = {"open", "high", "low", "close", "volume"}
 
@@ -25,6 +25,8 @@ def validate_ohlcv(data: pd.DataFrame) -> None:
     if data.empty:
         raise IndicatorError("OHLCV data is empty.")
 
+    numeric = {}
+
     for column in required:
         values = pd.to_numeric(data[column], errors="coerce")
 
@@ -34,17 +36,17 @@ def validate_ohlcv(data: pd.DataFrame) -> None:
         if (values < 0).any():
             raise IndicatorError(f"Negative values in {column}.")
 
-    if (data["close"] <= 0).any():
+        numeric[column] = values
+
+    if (numeric["close"] <= 0).any():
         raise IndicatorError("Close prices must be positive.")
 
-    if (data["high"] < data["low"]).any():
-        raise IndicatorError("High cannot be below low.")
-
     if (
-        (data["high"] < data["open"])
-        | (data["high"] < data["close"])
-        | (data["low"] > data["open"])
-        | (data["low"] > data["close"])
+        (numeric["high"] < numeric["low"])
+        | (numeric["high"] < numeric["open"])
+        | (numeric["high"] < numeric["close"])
+        | (numeric["low"] > numeric["open"])
+        | (numeric["low"] > numeric["close"])
     ).any():
         raise IndicatorError("Invalid OHLC price relationships.")
 
@@ -58,10 +60,12 @@ def calculate_ema(
     if period <= 0:
         raise IndicatorError("EMA period must be positive.")
 
-    if series.isna().any():
-        raise IndicatorError("EMA input contains missing values.")
+    values = pd.to_numeric(series, errors="coerce")
 
-    return series.ewm(
+    if values.isna().any() or not np.isfinite(values).all():
+        raise IndicatorError("Invalid EMA input.")
+
+    return values.ewm(
         span=period,
         adjust=False,
         min_periods=period,
@@ -77,13 +81,15 @@ def calculate_rsi(
     if period <= 0:
         raise IndicatorError("RSI period must be positive.")
 
-    if close.isna().any() or not np.isfinite(close).all():
+    values = pd.to_numeric(close, errors="coerce")
+
+    if values.isna().any() or not np.isfinite(values).all():
         raise IndicatorError("Invalid RSI input.")
 
-    if (close <= 0).any():
+    if (values <= 0).any():
         raise IndicatorError("Close prices must be positive.")
 
-    delta = close.diff()
+    delta = values.diff()
 
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -101,7 +107,6 @@ def calculate_rsi(
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
-
     rsi = 100 - (100 / (1 + rs))
 
     rsi = rsi.mask(
@@ -133,13 +138,17 @@ def calculate_atr(
 
     validate_ohlcv(data)
 
-    previous_close = data["close"].shift(1)
+    high = pd.to_numeric(data["high"], errors="raise")
+    low = pd.to_numeric(data["low"], errors="raise")
+    close = pd.to_numeric(data["close"], errors="raise")
+
+    previous_close = close.shift(1)
 
     true_range = pd.concat(
         [
-            data["high"] - data["low"],
-            (data["high"] - previous_close).abs(),
-            (data["low"] - previous_close).abs(),
+            high - low,
+            (high - previous_close).abs(),
+            (low - previous_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
@@ -162,9 +171,17 @@ def calculate_indicators(
 
     validate_ohlcv(data)
 
+    if ema_fast <= 0 or ema_slow <= 0:
+        raise IndicatorError("EMA periods must be positive.")
+
     if ema_fast >= ema_slow:
         raise IndicatorError(
             "Fast EMA must be smaller than slow EMA."
+        )
+
+    if ema_fast != 9 or ema_slow != 21:
+        raise IndicatorError(
+            "This strategy requires EMA 9 and EMA 21."
         )
 
     result = data.copy()
