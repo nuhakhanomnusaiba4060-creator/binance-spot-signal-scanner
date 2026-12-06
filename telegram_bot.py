@@ -35,15 +35,9 @@ class TelegramBot:
             raise ValueError("timeout must be greater than zero")
 
         self.enabled = bool(self.bot_token and self.chat_id)
-
         self.session = requests.Session()
-        self.session.headers.update(
-            {"Content-Type": "application/json"}
-        )
 
     def send_message(self, message: str) -> bool:
-        """Send a Telegram message. Return False if notifications are disabled."""
-
         if not self.enabled:
             logger.info("Telegram is not configured; notification skipped.")
             return False
@@ -51,10 +45,7 @@ class TelegramBot:
         if not message or not message.strip():
             raise ValueError("Telegram message cannot be empty")
 
-        url = (
-            f"{self.API_BASE_URL}/bot"
-            f"{self.bot_token}/sendMessage"
-        )
+        url = f"{self.API_BASE_URL}/bot{self.bot_token}/sendMessage"
 
         payload = {
             "chat_id": self.chat_id,
@@ -70,13 +61,11 @@ class TelegramBot:
                 timeout=self.timeout,
             )
             response.raise_for_status()
-
             result: dict[str, Any] = response.json()
 
             if not result.get("ok"):
                 raise TelegramError(
-                    f"Telegram API rejected the message: "
-                    f"{result.get('description', 'Unknown error')}"
+                    f"Telegram API error: {result.get('description')}"
                 )
 
             logger.info("Telegram notification sent successfully.")
@@ -84,16 +73,12 @@ class TelegramBot:
 
         except requests.RequestException as exc:
             raise TelegramError(
-                f"Telegram network request failed: {exc}"
+                f"Telegram request failed: {exc}"
             ) from exc
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
-        """Format a trading signal and its risk levels as HTML."""
-
         side = str(signal.side).upper()
-        symbol = str(signal.symbol).upper()
-        timeframe = str(signal.timeframe)
 
         if side not in {"BUY", "SELL"}:
             raise ValueError("Signal side must be BUY or SELL")
@@ -106,25 +91,21 @@ class TelegramBot:
         return (
             f"{emoji} <b>{side} SIGNAL</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Pair:</b> {symbol}\n"
-            f"<b>Timeframe:</b> {timeframe}\n"
+            f"<b>Pair:</b> {str(signal.symbol).upper()}\n"
+            f"<b>Timeframe:</b> {signal.timeframe}\n"
             f"<b>Entry:</b> {number(risk.entry_price)}\n"
             f"<b>Stop Loss:</b> {number(risk.stop_loss)}\n"
             f"<b>Take Profit:</b> {number(risk.take_profit)}\n"
-            f"<b>ATR:</b> {number(risk.atr)}\n"
-            f"<b>Risk/Reward:</b> 1:{number(risk.reward_risk_ratio)}\n"
+            f"<b>ATR:</b> {number(signal.atr)}\n"
+            f"<b>Risk/Reward:</b> 1:{number(risk.risk_reward_ratio)}\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"<i>Binance Spot signal only. "
-            f"No automatic orders are placed.</i>"
+            f"<i>Spot signal only. No automatic orders.</i>"
         )
 
     def send_signal(self, signal: Any, risk: Any) -> bool:
-        """Format and send one trading signal."""
-
-        message = self.format_signal(signal, risk)
-        return self.send_message(message)
+        return self.send_message(
+            self.format_signal(signal, risk)
+        )
 
     def close(self) -> None:
-        """Close the HTTP session."""
-
         self.session.close()
