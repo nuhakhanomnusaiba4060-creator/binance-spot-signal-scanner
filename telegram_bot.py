@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from html import escape
 from typing import Any
 
@@ -79,20 +80,54 @@ class TelegramBot:
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
-        side = str(signal.side).upper()
+        side = str(getattr(signal, "side", "")).upper()
 
         if side != "BUY":
             raise ValueError("This scanner sends BUY signals only.")
 
         def number(value: Any, precision: int = 8) -> str:
-            return f"{float(value):.{precision}g}"
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                raise ValueError("Signal contains a non-finite number.")
+            return f"{numeric:.{precision}g}"
 
         entry = float(risk.entry_price)
         stop = float(risk.stop_loss)
-        target = float(risk.take_profit)
+        t1 = float(getattr(risk, "t1", risk.take_profit))
 
-        stop_distance_pct = abs(entry - stop) / entry * 100
-        target_profit_pct = (target - entry) / entry * 100
+        t2_value = getattr(risk, "t2", None)
+        t3_value = getattr(risk, "t3", None)
+
+        if t2_value is None or t3_value is None:
+            raise ValueError(
+                "Risk data must contain T1, T2 and T3."
+            )
+
+        t2 = float(t2_value)
+        t3 = float(t3_value)
+        atr = float(risk.atr if hasattr(risk, "atr") else signal.atr)
+
+        if not all(
+            math.isfinite(value) and value > 0
+            for value in (entry, stop, t1, t2, t3, atr)
+        ):
+            raise ValueError("Invalid risk level in signal.")
+
+        if not stop < entry < t1 < t2 < t3:
+            raise ValueError("Invalid BUY risk-level ordering.")
+
+        stop_distance = entry - stop
+
+        def target_metrics(target: float) -> tuple[float, float]:
+            move_pct = (target - entry) / entry * 100
+            rr = (target - entry) / stop_distance
+            return move_pct, rr
+
+        t1_pct, t1_rr = target_metrics(t1)
+        t2_pct, t2_rr = target_metrics(t2)
+        t3_pct, t3_rr = target_metrics(t3)
+
+        stop_distance_pct = stop_distance / entry * 100
 
         symbol = escape(str(signal.symbol).upper())
         timeframe = escape(str(signal.timeframe))
@@ -103,7 +138,7 @@ class TelegramBot:
 
         rvol_text = (
             f"{number(rvol, 4)}x"
-            if rvol > 0
+            if math.isfinite(rvol) and rvol > 0
             else "তথ্য পাওয়া যায়নি"
         )
 
@@ -117,11 +152,20 @@ class TelegramBot:
             f"<b>Entry:</b> {number(entry)}\n"
             f"<b>Stop Loss:</b> {number(stop)}\n"
             f"<b>SL Distance:</b> {number(stop_distance_pct, 4)}%\n"
-            f"<b>T1:</b> {number(target)}\n"
-            f"<b>T1 Price Move:</b> +{number(target_profit_pct, 4)}%\n"
-            f"<b>ATR:</b> {number(signal.atr)}\n"
-            f"<b>Risk/Reward:</b> 1:{number(risk.risk_reward_ratio, 4)}\n"
             "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>T1 (2 ATR):</b> {number(t1)}\n"
+            f"<b>T1 Price Move:</b> +{number(t1_pct, 4)}%\n"
+            f"<b>T1 R:R:</b> 1:{number(t1_rr, 4)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>T2 (3 ATR):</b> {number(t2)}\n"
+            f"<b>T2 Price Move:</b> +{number(t2_pct, 4)}%\n"
+            f"<b>T2 R:R:</b> 1:{number(t2_rr, 4)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>T3 (4 ATR):</b> {number(t3)}\n"
+            f"<b>T3 Price Move:</b> +{number(t3_pct, 4)}%\n"
+            f"<b>T3 R:R:</b> 1:{number(t3_rr, 4)}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>ATR 14:</b> {number(atr)}\n"
             f"<b>RSI 14:</b> {number(rsi, 4)}\n"
             f"<b>Relative Volume:</b> {rvol_text}\n"
             "━━━━━━━━━━━━━━━━━━\n"
@@ -129,7 +173,7 @@ class TelegramBot:
             "<b>Ranking:</b> RSI 30% | EMA Momentum 40% | RVOL 30%\n"
             "<b>Minimum Score:</b> 7.0/10\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "<i>T1 is the configured ATR target; T2/T3 are not configured.</i>\n"
+            "<i>Targets are ATR-based estimates, not guaranteed executions.</i>\n"
             "<i>Investment size and net profit are not calculated.</i>\n"
             "<i>Spot only. No Futures, Margin or automatic orders.</i>"
         )
