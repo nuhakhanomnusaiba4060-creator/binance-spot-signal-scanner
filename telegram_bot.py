@@ -1,9 +1,10 @@
 
-"""Telegram notification service for Binance Spot BUY signals."""
+"""Telegram notification service for BUY-only Binance Spot signals."""
 
 from __future__ import annotations
 
 import logging
+from html import escape
 from typing import Any
 
 import requests
@@ -17,7 +18,7 @@ class TelegramError(Exception):
 
 
 class TelegramBot:
-    """Sends formatted BUY-only trading signal notifications."""
+    """Sends formatted BUY-only Spot signal notifications."""
 
     API_BASE_URL = "https://api.telegram.org"
 
@@ -78,51 +79,63 @@ class TelegramBot:
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
-        if str(signal.side).upper() != "BUY":
-            raise ValueError("Only BUY signals are supported.")
+        side = str(signal.side).upper()
 
-        def number(value: Any) -> str:
-            return f"{float(value):.8g}"
+        if side != "BUY":
+            raise ValueError("This scanner sends BUY signals only.")
+
+        def number(value: Any, precision: int = 8) -> str:
+            return f"{float(value):.{precision}g}"
 
         entry = float(risk.entry_price)
         stop = float(risk.stop_loss)
         target = float(risk.take_profit)
 
         stop_distance_pct = abs(entry - stop) / entry * 100
-        target_distance_pct = abs(target - entry) / entry * 100
+        target_profit_pct = (target - entry) / entry * 100
+
+        symbol = escape(str(signal.symbol).upper())
+        timeframe = escape(str(signal.timeframe))
+
+        score = float(getattr(signal, "score", 0.0))
+        rsi = float(getattr(signal, "rsi", 0.0))
+        rvol = float(getattr(signal, "relative_volume", 0.0))
+
+        rvol_text = (
+            f"{number(rvol, 4)}x"
+            if rvol > 0
+            else "তথ্য পাওয়া যায়নি"
+        )
 
         return (
             "🟢 <b>BINANCE SPOT BUY SIGNAL</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Pair:</b> {signal.symbol}\n"
-            f"<b>Timeframe:</b> {signal.timeframe}\n"
-            "<b>Strategy:</b> EMA 9/21 Crossover\n"
-            f"<b>Technical Score:</b> {number(signal.score)}/10\n"
+            f"<b>Pair:</b> {symbol}\n"
+            f"<b>Timeframe:</b> {timeframe}\n"
+            f"<b>Ranking Score:</b> {number(score, 3)}/10\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>Entry:</b> {number(entry)}\n"
-            f"<b>Stop Loss:</b> {number(stop)} "
-            f"(-{number(stop_distance_pct)}%)\n"
-            "<b>Stop Basis:</b> ATR × 1.5\n"
-            f"<b>T1:</b> {number(target)} "
-            f"(+{number(target_distance_pct)}%)\n"
-            "<b>Target Basis:</b> ATR × 2.0\n"
-            f"<b>Risk/Reward:</b> 1:{number(risk.risk_reward_ratio)}\n"
+            f"<b>Stop Loss:</b> {number(stop)}\n"
+            f"<b>SL Distance:</b> {number(stop_distance_pct, 4)}%\n"
+            f"<b>T1:</b> {number(target)}\n"
+            f"<b>T1 Price Move:</b> +{number(target_profit_pct, 4)}%\n"
+            f"<b>ATR:</b> {number(signal.atr)}\n"
+            f"<b>Risk/Reward:</b> 1:{number(risk.risk_reward_ratio, 4)}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>RSI 14:</b> {number(signal.rsi)}\n"
-            f"<b>Relative Volume:</b> {number(signal.relative_volume)}x\n"
-            f"<b>EMA Spread / ATR:</b> "
-            f"{number(signal.ema_spread_atr)}\n"
+            f"<b>RSI 14:</b> {number(rsi, 4)}\n"
+            f"<b>Relative Volume:</b> {rvol_text}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "<b>Signal:</b> BUY only\n"
-            "<b>Execution:</b> Manual Spot trading only\n"
-            "<i>No futures, no margin, no automatic orders. "
-            "Signal is not a profit guarantee.</i>"
+            "<b>Strategy:</b> EMA 9/21 + RSI BUY Crossover\n"
+            "<b>Ranking:</b> RSI 30% | EMA Momentum 40% | RVOL 30%\n"
+            "<b>Minimum Score:</b> 7.0/10\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<i>T1 is the configured ATR target; T2/T3 are not configured.</i>\n"
+            "<i>Investment size and net profit are not calculated.</i>\n"
+            "<i>Spot only. No Futures, Margin or automatic orders.</i>"
         )
 
     def send_signal(self, signal: Any, risk: Any) -> bool:
-        return self.send_message(
-            self.format_signal(signal, risk)
-        )
+        return self.send_message(self.format_signal(signal, risk))
 
     def close(self) -> None:
         self.session.close()
