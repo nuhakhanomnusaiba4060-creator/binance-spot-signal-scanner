@@ -69,7 +69,10 @@ def calculate_ema(series: pd.Series, period: int) -> pd.Series:
     ).mean()
 
 
-def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+def calculate_rsi(
+    close: pd.Series,
+    period: int = 14,
+) -> pd.Series:
     """Calculate RSI using Wilder's smoothing method."""
 
     if period <= 0:
@@ -103,19 +106,25 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     rsi = 100 - (100 / (1 + rs))
 
     rsi = rsi.mask(
-        (avg_loss == 0) & (avg_gain > 0), 100.0
+        (avg_loss == 0) & (avg_gain > 0),
+        100.0,
     )
     rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss > 0), 0.0
+        (avg_gain == 0) & (avg_loss > 0),
+        0.0,
     )
     rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss == 0), 50.0
+        (avg_gain == 0) & (avg_loss == 0),
+        50.0,
     )
 
     return rsi.clip(0, 100)
 
 
-def calculate_atr(data: pd.DataFrame, period: int = 14) -> pd.Series:
+def calculate_atr(
+    data: pd.DataFrame,
+    period: int = 14,
+) -> pd.Series:
     """Calculate Average True Range using Wilder's smoothing."""
 
     if period <= 0:
@@ -149,7 +158,7 @@ def calculate_relative_volume(
     volume: pd.Series,
     period: int = 20,
 ) -> pd.Series:
-    """Compare each candle volume with the previous N candles' mean."""
+    """Compare each candle's volume with the preceding candles' average."""
 
     if period <= 0:
         raise IndicatorError("Relative volume period must be positive.")
@@ -162,14 +171,12 @@ def calculate_relative_volume(
     if (values < 0).any():
         raise IndicatorError("Volume cannot be negative.")
 
-    previous_average = (
-        values.shift(1)
-        .rolling(window=period, min_periods=period)
-        .mean()
-    )
+    previous_average = values.shift(1).rolling(
+        window=period,
+        min_periods=period,
+    ).mean()
 
-    result = values / previous_average.replace(0, np.nan)
-    return result.replace([np.inf, -np.inf], np.nan)
+    return values.div(previous_average.replace(0, np.nan))
 
 
 def calculate_indicators(
@@ -208,7 +215,7 @@ def calculate_indicators(
     result["ema_21"] = calculate_ema(result["close"], ema_slow)
     result["rsi_14"] = calculate_rsi(result["close"], rsi_period)
     result["atr_14"] = calculate_atr(result, atr_period)
-    result["relative_volume"] = calculate_relative_volume(
+    result["rvol_20"] = calculate_relative_volume(
         result["volume"],
         period=20,
     )
