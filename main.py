@@ -3,11 +3,8 @@
 
 from __future__ import annotations
 
-import math
-import os
 import signal as system_signal
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,22 +22,30 @@ from signal_engine import SignalEngine
 from telegram_bot import TelegramBot
 
 
-class BinanceSpotScanner:
-    """Coordinate market data, BUY signal detection and ranked alerts."""
+MAX_SIGNALS_PER_SCAN = 4
+MINIMUM_RANKING_SCORE = 7.0
 
-    MAX_SIGNALS_PER_SCAN = 4
+
+class BinanceSpotScanner:
+    """Coordinate market data, BUY detection, ranking and Telegram alerts."""
 
     def __init__(self) -> None:
         load_dotenv()
         self.settings = get_settings()
 
         runtime_validator = getattr(
-            self.settings, "validate_runtime", None
+            self.settings,
+            "validate_runtime",
+            None,
         )
+
         if callable(runtime_validator):
             runtime_validator()
 
-        if not self._settings_have_telegram_credentials():
+        token = getattr(self.settings, "telegram_bot_token", None)
+        chat_id = getattr(self.settings, "telegram_chat_id", None)
+
+        if not token or not chat_id:
             raise ConfigError(
                 "Telegram is mandatory. Set both "
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
@@ -78,90 +83,31 @@ class BinanceSpotScanner:
         )
 
         self.telegram = TelegramBot(
-            bot_token=self.settings.telegram_bot_token,
-            chat_id=self.settings.telegram_chat_id,
+            bot_token=token,
+            chat_id=chat_id,
             timeout=self.settings.request_timeout_seconds,
         )
 
         self._stop_requested = False
         self._closed = False
-        self._collecting_scan = False
-        self._scan_candidates: list[dict[str, Any]] = []
-
-    def _settings_have_telegram_credentials(self) -> bool:
-        token = getattr(self.settings, "telegram_bot_token", None)
-        chat_id = getattr(self.settings, "telegram_chat_id", None)
-        enabled = getattr(self.settings, "telegram_enabled", None)
-
-        if enabled is not None and not bool(enabled):
-            return False
-
-        return bool(
-            token and str(token).strip()
-            and chat_id and str(chat_id).strip()
-        )
 
     def _telegram_is_enabled(self) -> bool:
-        return self._settings_have_telegram_credentials()
+        return bool(
+            getattr(self.settings, "telegram_bot_token", None)
+            and getattr(self.settings, "telegram_chat_id", None)
+            and getattr(self.telegram, "enabled", False)
+        )
 
     @staticmethod
-    def _normalize_timestamp(value: Any) -> str:
-        """Normalize supported timestamps to ISO-8601 UTC strings."""
-
-        if value is None:
-            raise ValueError("Signal timestamp is missing")
-
-        if hasattr(value, "to_pydatetime"):
-            value = value.to_pydatetime()
-
-        if isinstance(value, datetime):
-            result = value
-        else:
-            text = str(value).strip()
-            if not text:
-                raise ValueError("Signal timestamp is empty")
-
-            numeric: float | None
-            try:
-                numeric = float(text)
-            except (TypeError, ValueError):
-                numeric = None
-
-            if numeric is not None:
-                if not math.isfinite(numeric):
-                    raise ValueError("Signal timestamp is not finite")
-
-                # Binance timestamps are normally milliseconds.
-                if abs(numeric) >= 100_000_000_000:
-                    numeric /= 1000.0
-
-                result = datetime.fromtimestamp(
-                    numeric,
-                    tz=timezone.utc,
-                )
-            else:
-                normalized_text = text.replace("Z", "+00:00")
-                result = datetime.fromisoformat(normalized_text)
-
-        if result.tzinfo is None:
-            result = result.replace(tzinfo=timezone.utc)
-
-        return result.astimezone(timezone.utc).isoformat()
-
-    @classmethod
     def _database_signal(
-        cls,
         signal: Any,
         risk: Any,
         candle_time: Any,
     ) -> SimpleNamespace:
-        """Create a database record with a normalized UTC timestamp."""
+        timestamp = candle_time
 
-        timestamp = getattr(signal, "timestamp", None)
-        if timestamp is None:
-            timestamp = candle_time
-
-        normalized_timestamp = cls._normalize_timestamp(timestamp)
+        if hasattr(timestamp, "to_pydatetime"):
+            timestamp = timestamp.to_pydatetime()
 
         return SimpleNamespace(
             symbol=signal.symbol,
@@ -171,94 +117,16 @@ class BinanceSpotScanner:
             stop_loss=float(risk.stop_loss),
             take_profit=float(risk.take_profit),
             atr=float(signal.atr),
-            timestamp=normalized_timestamp,
+            timestamp=timestamp,
         )
 
-    @staticmethod
-    def _numeric_rank_value(signal: Any, attribute: str) -> float:
-        """Return a finite ranking value; missing values rank last."""
-
-        value = getattr(signal, attribute, None)
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError):
-            return float("-inf")
-
-        return numeric if math.isfinite(numeric) else float("-inf")
-
-    @staticmethod
-    def _candidate_key(
-        candidate: dict[str, Any],
-    ) -> tuple[str, str, str]:
-        signal = candidate["signal"]
-        return (
-            str(signal.symbol),
-            str(signal.timeframe),
-            str(getattr(signal, "timestamp", "")),
-        )
-
-    def _deliver_candidate(self, candidate: dict[str, Any]) -> str:
-        """Deliver one candidate and save only after confirmed delivery."""
-
-        detected = candidate["signal"]
-        risk = candidate["risk"]
-        record = candidate["record"]
-
-        if self.database.is_in_cooldown(
-            detected.symbol, detected.timeframe
-        ):
-            return "cooldown"
-
-        try:
-            sent = self.telegram.send_signal(detected, risk)
-        except Exception:
-            self.logger.exception(
-                "Telegram delivery failed for %s %s",
-                detected.symbol,
-                detected.timeframe,
-            )
-            return "alert_failed"
-
-        if sent is not True:
-            self.logger.error(
-                "Telegram did not confirm delivery for %s %s",
-                detected.symbol,
-                detected.timeframe,
-            )
-            return "alert_failed"
-
-        try:
-            self.database.save_signal(record)
-        except Exception:
-            self.logger.exception(
-                "Signal delivered but database save failed: %s %s",
-                detected.symbol,
-                detected.timeframe,
-            )
-            # Telegram delivery succeeded, but persistence failed.
-            return "persistence_failed"
-
-        self.logger.info(
-            "BUY signal sent: %s %s entry=%.8f stop=%.8f target=%.8f",
-            detected.symbol,
-            detected.timeframe,
-            risk.entry_price,
-            risk.stop_loss,
-            risk.take_profit,
-        )
-        return "signal"
-
-    def _analyze_market(self, symbol: str, timeframe: str) -> str:
-        """Analyze one pair and preserve the string status contract."""
-
+    def _analyze_market(
+        self,
+        symbol: str,
+        timeframe: str,
+    ) -> tuple[str, dict[str, Any] | None]:
         if self.database.is_in_cooldown(symbol, timeframe):
-            return "cooldown"
-
-        if not self._telegram_is_enabled():
-            self.logger.error(
-                "Telegram is disabled; signal processing blocked."
-            )
-            return "telegram_disabled"
+            return "cooldown", None
 
         candles = self.market_data.get_ohlcv(
             symbol=symbol,
@@ -267,7 +135,7 @@ class BinanceSpotScanner:
         )
 
         if candles is None or candles.empty:
-            return "no_data"
+            return "no_data", None
 
         enriched = calculate_indicators(
             data=candles,
@@ -284,10 +152,14 @@ class BinanceSpotScanner:
         )
 
         if detected is None:
-            return "no_signal"
+            return "no_signal", None
 
-        if str(getattr(detected, "side", "")).upper() != "BUY":
-            return "not_buy"
+        # BUY-only enforcement at the application boundary.
+        if detected.side != "BUY":
+            return "not_buy", None
+
+        if detected.score < MINIMUM_RANKING_SCORE:
+            return "below_score", None
 
         risk = self.risk_manager.calculate(
             entry_price=detected.entry_price,
@@ -301,160 +173,140 @@ class BinanceSpotScanner:
             candle_time=enriched.index[-1],
         )
 
-        candidate = {
+        return "candidate", {
             "signal": detected,
             "risk": risk,
             "record": record,
         }
 
-        if self._collecting_scan:
-            self._scan_candidates.append(candidate)
-            return "candidate"
+    def scan_once(self) -> dict[str, int]:
+        stats = {
+            "symbols": 0,
+            "pairs_checked": 0,
+            "candidates": 0,
+            "signals": 0,
+            "cooldown": 0,
+            "below_score": 0,
+            "no_data": 0,
+            "errors": 0,
+        }
 
-        return self._deliver_candidate(candidate)
-
-    def _send_ranked_candidates(
-        self,
-        candidates: list[dict[str, Any]],
-        stats: dict[str, int],
-    ) -> None:
-        """Deduplicate and send at most four highest-ranked candidates."""
-
-        unique_candidates: dict[
-            tuple[str, str, str], dict[str, Any]
-        ] = {}
-
-        for candidate in candidates:
-            key = self._candidate_key(candidate)
-            existing = unique_candidates.get(key)
-
-            if existing is None:
-                unique_candidates[key] = candidate
-                continue
-
-            new_score = self._numeric_rank_value(
-                candidate["signal"], "score"
+        if not self._telegram_is_enabled():
+            self.logger.error(
+                "Telegram is disabled; signal processing blocked."
             )
-            old_score = self._numeric_rank_value(
-                existing["signal"], "score"
+            return stats
+
+        symbols = self.client.get_usdt_symbols()
+
+        if not symbols:
+            self.logger.warning(
+                "Binance returned no eligible USDT spot symbols."
             )
+            return stats
 
-            if new_score > old_score:
-                unique_candidates[key] = candidate
+        stats["symbols"] = len(symbols)
+        candidates: list[dict[str, Any]] = []
 
-        ranked = sorted(
-            unique_candidates.values(),
+        for symbol in symbols:
+            if self._stop_requested:
+                break
+
+            for timeframe in self.settings.timeframes:
+                if self._stop_requested:
+                    break
+
+                stats["pairs_checked"] += 1
+
+                try:
+                    outcome, candidate = self._analyze_market(
+                        symbol,
+                        timeframe,
+                    )
+
+                    if outcome == "candidate" and candidate is not None:
+                        candidates.append(candidate)
+                    elif outcome == "cooldown":
+                        stats["cooldown"] += 1
+                    elif outcome == "below_score":
+                        stats["below_score"] += 1
+                    elif outcome == "no_data":
+                        stats["no_data"] += 1
+
+                except Exception:
+                    stats["errors"] += 1
+                    self.logger.exception(
+                        "Analysis failed for %s %s",
+                        symbol,
+                        timeframe,
+                    )
+
+        candidates.sort(
             key=lambda item: (
-                self._numeric_rank_value(item["signal"], "score"),
-                self._numeric_rank_value(
-                    item["signal"], "relative_volume"
-                ),
-                self._numeric_rank_value(item["signal"], "rsi"),
-                str(item["signal"].symbol),
+                float(item["signal"].score),
+                float(item["signal"].relative_volume),
             ),
             reverse=True,
         )
 
-        stats["qualified_candidates"] = len(ranked)
-        selected = ranked[:self.MAX_SIGNALS_PER_SCAN]
-        stats["selected"] = len(selected)
-        stats["not_selected"] = max(0, len(ranked) - len(selected))
+        selected = candidates[:MAX_SIGNALS_PER_SCAN]
+        stats["candidates"] = len(candidates)
 
         for candidate in selected:
             if self._stop_requested:
                 break
 
-            result = self._deliver_candidate(candidate)
+            detected = candidate["signal"]
+            risk = candidate["risk"]
+            record = candidate["record"]
 
-            if result == "signal":
+            try:
+                sent = self.telegram.send_signal(detected, risk)
+
+                if sent is not True:
+                    self.logger.error(
+                        "Telegram did not confirm delivery for %s %s",
+                        detected.symbol,
+                        detected.timeframe,
+                    )
+                    continue
+
+                # Cooldown begins only after confirmed Telegram delivery.
+                self.database.save_signal(record)
                 stats["signals"] += 1
-            elif result == "cooldown":
-                stats["cooldown"] += 1
-            elif result == "alert_failed":
-                stats["errors"] += 1
-            elif result == "persistence_failed":
-                stats["signals"] += 1
-                stats["errors"] += 1
 
-    def scan_once(self) -> dict[str, int]:
-        """Run one complete scan and deliver no more than four BUY signals."""
-
-        stats = {
-            "symbols": 0,
-            "pairs_checked": 0,
-            "signals": 0,
-            "cooldown": 0,
-            "no_data": 0,
-            "errors": 0,
-            "qualified_candidates": 0,
-            "selected": 0,
-            "not_selected": 0,
-        }
-
-        symbols = self.client.get_usdt_symbols()
-        if not symbols:
-            self.logger.warning(
-                "Binance returned no eligible USDT spot symbols"
-            )
-            return stats
-
-        stats["symbols"] = len(symbols)
-        self._scan_candidates = []
-        self._collecting_scan = True
-
-        try:
-            for symbol in symbols:
-                if self._stop_requested:
-                    break
-
-                for timeframe in self.settings.timeframes:
-                    if self._stop_requested:
-                        break
-
-                    stats["pairs_checked"] += 1
-
-                    try:
-                        outcome = self._analyze_market(symbol, timeframe)
-
-                        if outcome == "cooldown":
-                            stats["cooldown"] += 1
-                        elif outcome == "no_data":
-                            stats["no_data"] += 1
-                        elif outcome == "signal":
-                            stats["signals"] += 1
-                        elif outcome == "alert_failed":
-                            stats["errors"] += 1
-
-                    except Exception:
-                        stats["errors"] += 1
-                        self.logger.exception(
-                            "Analysis failed for %s %s",
-                            symbol,
-                            timeframe,
-                        )
-        finally:
-            self._collecting_scan = False
-
-        try:
-            if not self._stop_requested:
-                self._send_ranked_candidates(
-                    self._scan_candidates, stats
+                self.logger.info(
+                    "BUY signal sent: %s %s score=%.2f "
+                    "entry=%.8f stop=%.8f target=%.8f",
+                    detected.symbol,
+                    detected.timeframe,
+                    detected.score,
+                    risk.entry_price,
+                    risk.stop_loss,
+                    risk.take_profit,
                 )
-        finally:
-            self._scan_candidates = []
+
+            except Exception:
+                stats["errors"] += 1
+                self.logger.exception(
+                    "Signal delivery/save failed for %s %s",
+                    detected.symbol,
+                    detected.timeframe,
+                )
 
         self.logger.info(
             "Scan complete: symbols=%d checked=%d candidates=%d "
-            "selected=%d sent=%d cooldown=%d no_data=%d errors=%d",
+            "sent=%d cooldown=%d below_score=%d no_data=%d errors=%d",
             stats["symbols"],
             stats["pairs_checked"],
-            stats["qualified_candidates"],
-            stats["selected"],
+            stats["candidates"],
             stats["signals"],
             stats["cooldown"],
+            stats["below_score"],
             stats["no_data"],
             stats["errors"],
         )
+
         return stats
 
     def request_stop(self, *_: Any) -> None:
@@ -463,7 +315,7 @@ class BinanceSpotScanner:
 
     def run_forever(self) -> None:
         self.logger.info(
-            "Binance Spot Scanner started; timeframes=%s",
+            "Binance Spot BUY Scanner started; timeframes=%s",
             ",".join(self.settings.timeframes),
         )
 
@@ -483,8 +335,10 @@ class BinanceSpotScanner:
 
             if not self._stop_requested and wait_seconds:
                 self.logger.info(
-                    "Next scan in %.1f seconds", wait_seconds
+                    "Next scan in %.1f seconds",
+                    wait_seconds,
                 )
+
                 deadline = time.monotonic() + wait_seconds
 
                 while (
@@ -496,17 +350,16 @@ class BinanceSpotScanner:
                     )
 
     def close(self) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
 
         self._closed = True
-        resources = (
+
+        for resource_name, resource in (
             ("telegram", getattr(self, "telegram", None)),
             ("binance client", getattr(self, "client", None)),
             ("database", getattr(self, "database", None)),
-        )
-
-        for resource_name, resource in resources:
+        ):
             if resource is None:
                 continue
 
@@ -516,7 +369,8 @@ class BinanceSpotScanner:
                     close()
             except Exception:
                 self.logger.exception(
-                    "Failed to close %s", resource_name
+                    "Failed to close %s",
+                    resource_name,
                 )
 
         self.logger.info("Binance Spot Scanner stopped")
@@ -531,18 +385,24 @@ def main() -> None:
     ):
         try:
             system_signal.signal(
-                stop_signal, scanner.request_stop
+                stop_signal,
+                scanner.request_stop,
             )
         except (ValueError, OSError):
             pass
 
     try:
+        # GitHub Actions can set SCAN_ONCE=1 for one scan per scheduled run.
+        import os
+
         if os.getenv("SCAN_ONCE", "").strip() == "1":
             scanner.scan_once()
         else:
             scanner.run_forever()
+
     except KeyboardInterrupt:
         scanner.request_stop()
+
     finally:
         scanner.close()
 
