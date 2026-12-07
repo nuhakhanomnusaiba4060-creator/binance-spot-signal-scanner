@@ -1,13 +1,15 @@
 
-"""Binance public Spot API client."""
+"""Binance public Spot API client with Top USDT volume selection."""
 
 from __future__ import annotations
 
+import math
+import os
 import time
-import requests
-
 from typing import Any
 from urllib.parse import urlparse
+
+import requests
 
 
 class BinanceAPIError(Exception):
@@ -17,13 +19,53 @@ class BinanceAPIError(Exception):
 class BinanceClient:
     """Read-only Binance Spot market data client."""
 
+    TOP_SYMBOL_LIMIT = 300
+    SYMBOL_CACHE_SECONDS = 3600
+
+    # Known non-crypto assets. Extend this list when Binance adds products.
+    EXCLUDED_BASE_ASSETS = {
+        # Known tokenized stock products
+        "GSB",
+        "ASMLB",
+
+        # Stablecoins
+        "USDT",
+        "USDC",
+        "BUSD",
+        "TUSD",
+        "FDUSD",
+        "USDP",
+        "DAI",
+        "UST",
+        "USTC",
+        "USDE",
+        "USDS",
+        "PYUSD",
+        "EURC",
+        "EURI",
+        "AEUR",
+        "USDD",
+        "FRAX",
+        "LUSD",
+        "GUSD",
+        "SUSD",
+        "USDJ",
+        "USD1",
+    }
+
+    LEVERAGED_SUFFIXES = (
+        "UP",
+        "DOWN",
+        "BULL",
+        "BEAR",
+    )
+
     def __init__(
         self,
         base_url: str = "https://api.binance.com",
         timeout: float = 10.0,
         max_retries: int = 3,
     ) -> None:
-
         parsed = urlparse(base_url)
 
         if parsed.scheme != "https" or not parsed.netloc:
@@ -41,15 +83,29 @@ class BinanceClient:
 
         self.session = requests.Session()
         self.session.headers.update({
-            "User-Agent": "Binance-Spot-Signal-Scanner/1.0"
+            "User-Agent": "Binance-Spot-Signal-Scanner/1.1"
         })
+
+        self._symbol_cache: list[str] = []
+        self._symbol_cache_time = 0.0
+
+        self._excluded_assets = set(self.EXCLUDED_BASE_ASSETS)
+
+        # Optional additional exclusions, comma-separated.
+        extra_exclusions = os.getenv(
+            "EXCLUDED_BASE_ASSETS", ""
+        )
+
+        for asset in extra_exclusions.split(","):
+            asset = asset.strip().upper()
+            if asset:
+                self._excluded_assets.add(asset)
 
     def _request(
         self,
         endpoint: str,
         params: dict[str, Any] | None = None,
     ) -> Any:
-
         url = f"{self.base_url}{endpoint}"
 
         for attempt in range(self.max_retries + 1):
@@ -64,9 +120,6 @@ class BinanceClient:
                     raise BinanceAPIError(
                         f"Binance rate limit: HTTP {response.status_code}"
                     )
-
-                if response.status_code >= 500:
-                    response.raise_for_status()
 
                 response.raise_for_status()
                 return response.json()
@@ -94,24 +147,126 @@ class BinanceClient:
 
         return result
 
-    def get_usdt_symbols(self) -> list[str]:
-        """Return active Spot USDT trading pairs."""
+    def get_24h_tickers(self) -> list[dict[str, Any]]:
+        """Get 24-hour ticker statistics for Binance symbols."""
+
+        result = self._request("/api/v3/ticker/24hr")
+
+        if not isinstance(result, list):
+            raise BinanceAPIError("Invalid 24-hour ticker response.")
+
+        return result
+
+    def _is_excluded_asset(self, base_asset: str) -> bool:
+        """Reject known non-crypto and leveraged token assets."""
+
+        asset = base_asset.upper()
+
+        if asset in self._excluded_assets:
+            return True
+
+        return asset.endswith(self.LEVERAGED_SUFFIXES)
+
+    def get_usdt_symbols(
+        self,
+        limit: int = TOP_SYMBOL_LIMIT,
+        refresh: bool = False,
+    ) -> list[str]:
+        """
+        Return the highest-volume eligible Binance Spot USDT pairs.
+
+        Ranking uses 24-hour quoteVolume in USDT.
+        The result is cached for one hour.
+        """
+
+        if not 1 <= limit <= 1000:
+            raise ValueError("Symbol limit must be between 1 and 1000.")
+
+        now = time.monotonic()
+
+        if (
+            not refresh
+            and self._symbol_cache
+            and now - self._symbol_cache_time < self.SYMBOL_CACHE_SECONDS
+        ):
+            return self._symbol_cache[:limit]
 
         info = self.get_exchange_info()
-        symbols = []
+        tickers = self.get_24h_tickers()
 
-        for item in info.get("symbols", []):
+        exchange_symbols = info.get("symbols")
+
+        if not isinstance(exchange_symbols, list):
+            raise BinanceAPIError(
+                "Invalid symbols field in exchange information."
+            )
+
+        ticker_volume: dict[str, float] = {}
+
+        for ticker in tickers:
+            if not isinstance(ticker, dict):
+                continue
+
+            symbol = ticker.get("symbol")
+
+            try:
+                quote_volume = float(ticker.get("quoteVolume"))
+            except (TypeError, ValueError):
+                continue
+
             if (
-                item.get("status") == "TRADING"
-                and item.get("quoteAsset") == "USDT"
-                and item.get("isSpotTradingAllowed") is True
+                isinstance(symbol, str)
+                and math.isfinite(quote_volume)
+                and quote_volume > 0
             ):
-                symbol = item.get("symbol")
+                ticker_volume[symbol] = quote_volume
 
-                if isinstance(symbol, str):
-                    symbols.append(symbol)
+        eligible: list[tuple[str, float]] = []
 
-        return sorted(set(symbols))
+        for item in exchange_symbols:
+            if not isinstance(item, dict):
+                continue
+
+            if (
+                item.get("status") != "TRADING"
+                or item.get("quoteAsset") != "USDT"
+                or item.get("isSpotTradingAllowed") is not True
+            ):
+                continue
+
+            symbol = item.get("symbol")
+            base_asset = item.get("baseAsset")
+
+            if not isinstance(symbol, str):
+                continue
+
+            if not isinstance(base_asset, str):
+                continue
+
+            if self._is_excluded_asset(base_asset):
+                continue
+
+            quote_volume = ticker_volume.get(symbol)
+
+            if quote_volume is None:
+                continue
+
+            eligible.append((symbol, quote_volume))
+
+        # Highest 24-hour USDT quote volume first.
+        eligible.sort(
+            key=lambda item: (-item[1], item[0])
+        )
+
+        selected = [
+            symbol
+            for symbol, _ in eligible[:self.TOP_SYMBOL_LIMIT]
+        ]
+
+        self._symbol_cache = selected
+        self._symbol_cache_time = time.monotonic()
+
+        return selected[:limit]
 
     def get_klines(
         self,
@@ -119,7 +274,6 @@ class BinanceClient:
         interval: str,
         limit: int = 100,
     ) -> list:
-
         allowed_intervals = {"5m", "15m", "1h"}
 
         if interval not in allowed_intervals:
@@ -157,7 +311,11 @@ class BinanceClient:
 
         for item in result:
             try:
-                prices[item["symbol"]] = float(item["price"])
+                price = float(item["price"])
+
+                if math.isfinite(price) and price > 0:
+                    prices[item["symbol"]] = price
+
             except (KeyError, TypeError, ValueError):
                 continue
 
