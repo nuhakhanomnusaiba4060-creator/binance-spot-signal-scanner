@@ -41,9 +41,7 @@ permissions:
 jobs:
   test:
     name: Python Tests
-
     if: github.event_name != 'schedule'
-
     runs-on: ubuntu-latest
 
     steps:
@@ -85,13 +83,11 @@ jobs:
 
   auto-scan:
     name: Binance Spot Automatic Scanner
-
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_scanner)
 
     runs-on: ubuntu-latest
-
     timeout-minutes: 10
 
     concurrency:
@@ -122,23 +118,14 @@ jobs:
           restore-keys: |
             scanner-db-${{ github.ref_name }}-
 
-      - name: Run Binance Spot Auto Scanner
+      - name: Run Binance Spot Auto Scanner Once
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SCAN_INTERVAL_SECONDS: "300"
+          SCAN_ONCE: "1"
           DATABASE_PATH: storage/signals.db
           PYTHONUNBUFFERED: "1"
         run: |
           mkdir -p storage
-
-          set +e
-          timeout --signal=INT --kill-after=30s 5m python main.py
-          STATUS=$?
-
-          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ]; then
-            echo "Scheduled scanner execution completed its time limit."
-            exit 0
-          fi
-
-          exit "$STATUS"
+          python main.py
