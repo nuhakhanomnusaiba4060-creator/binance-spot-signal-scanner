@@ -12,7 +12,7 @@ class IndicatorError(ValueError):
 
 
 def validate_ohlcv(data: pd.DataFrame) -> None:
-    """Validate and check required OHLCV columns."""
+    """Validate required OHLCV columns and their values."""
 
     required = {"open", "high", "low", "close", "volume"}
 
@@ -41,13 +41,15 @@ def validate_ohlcv(data: pd.DataFrame) -> None:
     if (numeric["close"] <= 0).any():
         raise IndicatorError("Close prices must be positive.")
 
-    if (
+    invalid_ohlc = (
         (numeric["high"] < numeric["low"])
         | (numeric["high"] < numeric["open"])
         | (numeric["high"] < numeric["close"])
         | (numeric["low"] > numeric["open"])
         | (numeric["low"] > numeric["close"])
-    ).any():
+    )
+
+    if invalid_ohlc.any():
         raise IndicatorError("Invalid OHLC price relationships.")
 
 
@@ -158,10 +160,12 @@ def calculate_relative_volume(
     volume: pd.Series,
     period: int = 20,
 ) -> pd.Series:
-    """Compare each candle's volume with the preceding candles' average."""
+    """Compare current volume with the preceding candles' average."""
 
     if period <= 0:
-        raise IndicatorError("Relative volume period must be positive.")
+        raise IndicatorError(
+            "Relative volume period must be positive."
+        )
 
     values = pd.to_numeric(volume, errors="coerce")
 
@@ -176,7 +180,9 @@ def calculate_relative_volume(
         min_periods=period,
     ).mean()
 
-    return values.div(previous_average.replace(0, np.nan))
+    return values.div(
+        previous_average.replace(0, np.nan)
+    )
 
 
 def calculate_indicators(
@@ -186,7 +192,7 @@ def calculate_indicators(
     rsi_period: int = 14,
     atr_period: int = 14,
 ) -> pd.DataFrame:
-    """Calculate strategy indicators and relative volume."""
+    """Calculate strategy indicators and compatible RVOL columns."""
 
     validate_ohlcv(data)
 
@@ -211,13 +217,26 @@ def calculate_indicators(
             errors="raise",
         )
 
-    result["ema_9"] = calculate_ema(result["close"], ema_fast)
-    result["ema_21"] = calculate_ema(result["close"], ema_slow)
-    result["rsi_14"] = calculate_rsi(result["close"], rsi_period)
-    result["atr_14"] = calculate_atr(result, atr_period)
-    result["rvol_20"] = calculate_relative_volume(
+    result["ema_9"] = calculate_ema(
+        result["close"], ema_fast
+    )
+    result["ema_21"] = calculate_ema(
+        result["close"], ema_slow
+    )
+    result["rsi_14"] = calculate_rsi(
+        result["close"], rsi_period
+    )
+    result["atr_14"] = calculate_atr(
+        result, atr_period
+    )
+
+    relative_volume = calculate_relative_volume(
         result["volume"],
         period=20,
     )
+
+    # Both names contain exactly the same calculation.
+    result["rvol_20"] = relative_volume
+    result["relative_volume"] = relative_volume
 
     return result
