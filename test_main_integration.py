@@ -21,7 +21,7 @@ class MainIntegrationTests(unittest.TestCase):
         self.settings = SimpleNamespace(
             database_path=self.database_path,
             log_level="INFO",
-            binance_base_url="https://api.binance.com",
+            binance_base_url="https://data-api.binance.vision",
             request_timeout_seconds=10,
             max_retries=3,
             kline_limit=100,
@@ -80,14 +80,35 @@ class MainIntegrationTests(unittest.TestCase):
 
         self.patches = [
             patch("main.get_settings", return_value=self.settings),
-            patch("main.setup_logger", return_value=Mock(spec=logging.Logger)),
+            patch(
+                "main.setup_logger",
+                return_value=Mock(spec=logging.Logger),
+            ),
             patch("main.BinanceClient", return_value=self.client),
-            patch("main.MarketDataProvider", return_value=self.market_data),
-            patch("main.SignalEngine", return_value=self.signal_engine),
-            patch("main.RiskManager", return_value=self.risk_manager),
-            patch("main.SignalDatabase", return_value=self.database),
-            patch("main.TelegramBot", return_value=self.telegram),
-            patch("main.calculate_indicators", side_effect=lambda data, **kwargs: data),
+            patch(
+                "main.MarketDataProvider",
+                return_value=self.market_data,
+            ),
+            patch(
+                "main.SignalEngine",
+                return_value=self.signal_engine,
+            ),
+            patch(
+                "main.RiskManager",
+                return_value=self.risk_manager,
+            ),
+            patch(
+                "main.SignalDatabase",
+                return_value=self.database,
+            ),
+            patch(
+                "main.TelegramBot",
+                return_value=self.telegram,
+            ),
+            patch(
+                "main.calculate_indicators",
+                side_effect=lambda data, **kwargs: data,
+            ),
         ]
 
         for item in self.patches:
@@ -130,14 +151,14 @@ class MainIntegrationTests(unittest.TestCase):
         self.assertEqual(result, "alert_failed")
         self.database.save_signal.assert_not_called()
 
-    def test_disabled_telegram_still_saves_signal(self) -> None:
+    def test_disabled_telegram_does_not_save_signal(self) -> None:
         self.settings.telegram_enabled = False
 
         result = self.scanner._analyze_market("BTCUSDT", "5m")
 
-        self.assertEqual(result, "signal")
+        self.assertEqual(result, "telegram_disabled")
         self.telegram.send_signal.assert_not_called()
-        self.database.save_signal.assert_called_once()
+        self.database.save_signal.assert_not_called()
 
     def test_cooldown_prevents_signal_processing(self) -> None:
         self.database.is_in_cooldown.return_value = True
