@@ -1,10 +1,11 @@
 
-"""BUY signal detection and technical quality ranking."""
+"""BUY signal detection and technical candidate ranking."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Literal
+import math
 
 import pandas as pd
 
@@ -20,14 +21,13 @@ class TradingSignal:
     entry_price: float
     atr: float
     timestamp: str
-    rsi: float
-    relative_volume: float
-    ema_spread_atr: float
-    score: float
+    rsi: float = 0.0
+    relative_volume: float = 0.0
+    score: float = 0.0
 
 
 class SignalEngine:
-    """Detect BUY EMA crossovers and rank their technical quality."""
+    """Detect BUY EMA crossovers and calculate a ranking score."""
 
     VALID_TIMEFRAMES = {"5m", "15m", "1h"}
 
@@ -37,10 +37,9 @@ class SignalEngine:
         "ema_21",
         "rsi_14",
         "atr_14",
-        "relative_volume",
     }
 
-    MINIMUM_SCORE = 7.0
+    MINIMUM_RANKING_SCORE = 7.0
 
     def __init__(self, rsi_threshold: float = 50.0) -> None:
         if not 0 < rsi_threshold < 100:
@@ -49,46 +48,43 @@ class SignalEngine:
         self.rsi_threshold = rsi_threshold
 
     @staticmethod
-    def calculate_score(
+    def _clamp(value: float) -> float:
+        return max(0.0, min(10.0, value))
+
+    @classmethod
+    def calculate_ranking_score(
+        cls,
         rsi: float,
-        ema_spread_atr: float,
+        ema_fast: float,
+        ema_slow: float,
+        atr: float,
         relative_volume: float,
     ) -> float:
-        """Return a transparent technical ranking score out of 10."""
+        """Calculate a transparent 0-10 technical ranking score."""
 
-        # RSI strength: maximum 3 points.
-        if 60 <= rsi <= 70:
-            rsi_score = 3.0
-        elif 55 <= rsi < 60 or 70 < rsi <= 75:
-            rsi_score = 2.0
-        elif 50 < rsi < 55 or 75 < rsi <= 80:
-            rsi_score = 1.0
+        rsi_component = cls._clamp(
+            ((rsi - 50.0) / 15.0) * 10.0
+        )
+
+        ema_atr_ratio = (ema_fast - ema_slow) / atr
+        momentum_component = cls._clamp(
+            (ema_atr_ratio / 0.5) * 10.0
+        )
+
+        if not math.isfinite(relative_volume) or relative_volume <= 0:
+            volume_component = 0.0
         else:
-            rsi_score = 0.0
+            volume_component = cls._clamp(
+                ((relative_volume - 1.0) / 1.0) * 10.0
+            )
 
-        # EMA spread relative to ATR: maximum 3 points.
-        if ema_spread_atr >= 0.50:
-            ema_score = 3.0
-        elif ema_spread_atr >= 0.25:
-            ema_score = 2.0
-        elif ema_spread_atr >= 0.10:
-            ema_score = 1.0
-        else:
-            ema_score = 0.0
+        score = (
+            rsi_component * 0.30
+            + momentum_component * 0.40
+            + volume_component * 0.30
+        )
 
-        # Relative volume: maximum 4 points.
-        if relative_volume >= 1.50:
-            volume_score = 4.0
-        elif relative_volume >= 1.20:
-            volume_score = 3.0
-        elif relative_volume >= 1.00:
-            volume_score = 2.0
-        elif relative_volume >= 0.80:
-            volume_score = 1.0
-        else:
-            volume_score = 0.0
-
-        return round(rsi_score + ema_score + volume_score, 2)
+        return round(score, 2)
 
     def detect_signal(
         self,
@@ -96,12 +92,15 @@ class SignalEngine:
         symbol: str,
         timeframe: str,
     ) -> TradingSignal | None:
-        """Detect a BUY crossover on the latest supplied closed candle."""
+        """Detect a BUY crossover on the latest supplied candle."""
 
         if timeframe not in self.VALID_TIMEFRAMES:
             raise ValueError("Unsupported timeframe.")
 
-        if not isinstance(symbol, str) or not symbol.endswith("USDT"):
+        if (
+            not isinstance(symbol, str)
+            or not symbol.endswith("USDT")
+        ):
             raise ValueError("Only USDT trading pairs are supported.")
 
         if not isinstance(data, pd.DataFrame):
@@ -110,7 +109,7 @@ class SignalEngine:
         if not self.REQUIRED_COLUMNS.issubset(data.columns):
             raise ValueError("Required indicator columns are missing.")
 
-        if len(data) < 22:
+        if len(data) < 2:
             return None
 
         previous = data.iloc[-2]
@@ -124,7 +123,6 @@ class SignalEngine:
             current["ema_21"],
             current["rsi_14"],
             current["atr_14"],
-            current["relative_volume"],
         ]
 
         if any(pd.isna(value) for value in values):
@@ -138,7 +136,6 @@ class SignalEngine:
             slow = float(current["ema_21"])
             rsi = float(current["rsi_14"])
             atr = float(current["atr_14"])
-            relative_volume = float(current["relative_volume"])
         except (TypeError, ValueError):
             return None
 
@@ -150,22 +147,15 @@ class SignalEngine:
             slow,
             rsi,
             atr,
-            relative_volume,
         ]
 
-        if any(
-            not pd.notna(value) or abs(value) == float("inf")
-            for value in numeric_values
-        ):
+        if not all(math.isfinite(value) for value in numeric_values):
             return None
 
-        if close <= 0 or atr <= 0 or relative_volume < 0:
+        if close <= 0 or atr <= 0 or not 0 <= rsi <= 100:
             return None
 
-        if not 0 <= rsi <= 100:
-            return None
-
-        # Existing BUY entry rules are unchanged.
+        # Preserve the existing BUY entry rules.
         buy_condition = (
             previous_fast <= previous_slow
             and fast > slow
@@ -176,19 +166,23 @@ class SignalEngine:
         if not buy_condition:
             return None
 
-        ema_spread_atr = (fast - slow) / atr
+        relative_volume = 0.0
 
-        if ema_spread_atr <= 0:
-            return None
+        if "rvol_20" in data.columns:
+            try:
+                candidate_rvol = float(current["rvol_20"])
+                if math.isfinite(candidate_rvol) and candidate_rvol > 0:
+                    relative_volume = candidate_rvol
+            except (TypeError, ValueError):
+                pass
 
-        score = self.calculate_score(
+        score = self.calculate_ranking_score(
             rsi=rsi,
-            ema_spread_atr=ema_spread_atr,
+            ema_fast=fast,
+            ema_slow=slow,
+            atr=atr,
             relative_volume=relative_volume,
         )
-
-        if score < self.MINIMUM_SCORE:
-            return None
 
         timestamp = str(data.index[-1])
 
@@ -204,6 +198,5 @@ class SignalEngine:
             timestamp=timestamp,
             rsi=rsi,
             relative_volume=relative_volume,
-            ema_spread_atr=ema_spread_atr,
             score=score,
         )
