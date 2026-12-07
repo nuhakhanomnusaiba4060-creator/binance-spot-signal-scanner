@@ -51,10 +51,7 @@ def validate_ohlcv(data: pd.DataFrame) -> None:
         raise IndicatorError("Invalid OHLC price relationships.")
 
 
-def calculate_ema(
-    series: pd.Series,
-    period: int,
-) -> pd.Series:
+def calculate_ema(series: pd.Series, period: int) -> pd.Series:
     """Calculate Exponential Moving Average."""
 
     if period <= 0:
@@ -72,10 +69,7 @@ def calculate_ema(
     ).mean()
 
 
-def calculate_rsi(
-    close: pd.Series,
-    period: int = 14,
-) -> pd.Series:
+def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     """Calculate RSI using Wilder's smoothing method."""
 
     if period <= 0:
@@ -90,7 +84,6 @@ def calculate_rsi(
         raise IndicatorError("Close prices must be positive.")
 
     delta = values.diff()
-
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
@@ -110,27 +103,19 @@ def calculate_rsi(
     rsi = 100 - (100 / (1 + rs))
 
     rsi = rsi.mask(
-        (avg_loss == 0) & (avg_gain > 0),
-        100.0,
+        (avg_loss == 0) & (avg_gain > 0), 100.0
     )
-
     rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss > 0),
-        0.0,
+        (avg_gain == 0) & (avg_loss > 0), 0.0
     )
-
     rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss == 0),
-        50.0,
+        (avg_gain == 0) & (avg_loss == 0), 50.0
     )
 
     return rsi.clip(0, 100)
 
 
-def calculate_atr(
-    data: pd.DataFrame,
-    period: int = 14,
-) -> pd.Series:
+def calculate_atr(data: pd.DataFrame, period: int = 14) -> pd.Series:
     """Calculate Average True Range using Wilder's smoothing."""
 
     if period <= 0:
@@ -160,6 +145,33 @@ def calculate_atr(
     ).mean()
 
 
+def calculate_relative_volume(
+    volume: pd.Series,
+    period: int = 20,
+) -> pd.Series:
+    """Compare each candle volume with the previous N candles' mean."""
+
+    if period <= 0:
+        raise IndicatorError("Relative volume period must be positive.")
+
+    values = pd.to_numeric(volume, errors="coerce")
+
+    if values.isna().any() or not np.isfinite(values).all():
+        raise IndicatorError("Invalid volume input.")
+
+    if (values < 0).any():
+        raise IndicatorError("Volume cannot be negative.")
+
+    previous_average = (
+        values.shift(1)
+        .rolling(window=period, min_periods=period)
+        .mean()
+    )
+
+    result = values / previous_average.replace(0, np.nan)
+    return result.replace([np.inf, -np.inf], np.nan)
+
+
 def calculate_indicators(
     data: pd.DataFrame,
     ema_fast: int = 9,
@@ -167,7 +179,7 @@ def calculate_indicators(
     rsi_period: int = 14,
     atr_period: int = 14,
 ) -> pd.DataFrame:
-    """Calculate all required indicators."""
+    """Calculate strategy indicators and relative volume."""
 
     validate_ohlcv(data)
 
@@ -192,24 +204,13 @@ def calculate_indicators(
             errors="raise",
         )
 
-    result["ema_9"] = calculate_ema(
-        result["close"],
-        ema_fast,
-    )
-
-    result["ema_21"] = calculate_ema(
-        result["close"],
-        ema_slow,
-    )
-
-    result["rsi_14"] = calculate_rsi(
-        result["close"],
-        rsi_period,
-    )
-
-    result["atr_14"] = calculate_atr(
-        result,
-        atr_period,
+    result["ema_9"] = calculate_ema(result["close"], ema_fast)
+    result["ema_21"] = calculate_ema(result["close"], ema_slow)
+    result["rsi_14"] = calculate_rsi(result["close"], rsi_period)
+    result["atr_14"] = calculate_atr(result, atr_period)
+    result["relative_volume"] = calculate_relative_volume(
+        result["volume"],
+        period=20,
     )
 
     return result
