@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import logging
 import signal as system_signal
 import time
 from pathlib import Path
@@ -13,7 +12,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from binance_client import BinanceClient
-from config import get_settings
+from config import ConfigError, get_settings
 from indicators import calculate_indicators
 from logger import setup_logger
 from market_data import MarketDataProvider
@@ -29,6 +28,40 @@ class BinanceSpotScanner:
     def __init__(self) -> None:
         load_dotenv()
         self.settings = get_settings()
+
+        # Telegram is mandatory: validate before creating any resources.
+        runtime_validator = getattr(
+            self.settings,
+            "validate_runtime",
+            None,
+        )
+
+        if callable(runtime_validator):
+            runtime_validator()
+        else:
+            token = getattr(
+                self.settings,
+                "telegram_bot_token",
+                None,
+            )
+            chat_id = getattr(
+                self.settings,
+                "telegram_chat_id",
+                None,
+            )
+
+            if not token or not chat_id:
+                raise ConfigError(
+                    "Telegram is mandatory. Set both "
+                    "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+                )
+
+        if not self._settings_have_telegram_credentials():
+            raise ConfigError(
+                "Telegram is mandatory. Set both "
+                "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+            )
+
         self.logger = setup_logger(
             name="binance_spot_scanner",
             level=self.settings.log_level,
@@ -48,8 +81,12 @@ class BinanceSpotScanner:
         )
         self.signal_engine = SignalEngine(rsi_threshold=50.0)
         self.risk_manager = RiskManager(
-            stop_loss_multiplier=self.settings.stop_loss_atr_multiplier,
-            take_profit_multiplier=self.settings.take_profit_atr_multiplier,
+            stop_loss_multiplier=(
+                self.settings.stop_loss_atr_multiplier
+            ),
+            take_profit_multiplier=(
+                self.settings.take_profit_atr_multiplier
+            ),
         )
         self.database = SignalDatabase(
             database_path=str(database_path),
@@ -64,15 +101,36 @@ class BinanceSpotScanner:
         self._stop_requested = False
         self._closed = False
 
-    def _telegram_is_enabled(self) -> bool:
-        enabled = getattr(self.settings, "telegram_enabled", None)
-        if enabled is not None:
-            return bool(enabled)
+    def _settings_have_telegram_credentials(self) -> bool:
+        token = getattr(
+            self.settings,
+            "telegram_bot_token",
+            None,
+        )
+        chat_id = getattr(
+            self.settings,
+            "telegram_chat_id",
+            None,
+        )
+
+        enabled = getattr(
+            self.settings,
+            "telegram_enabled",
+            None,
+        )
+
+        if enabled is not None and not bool(enabled):
+            return False
 
         return bool(
-            self.settings.telegram_bot_token
-            and self.settings.telegram_chat_id
+            token
+            and str(token).strip()
+            and chat_id
+            and str(chat_id).strip()
         )
+
+    def _telegram_is_enabled(self) -> bool:
+        return self._settings_have_telegram_credentials()
 
     @staticmethod
     def _database_signal(
@@ -96,9 +154,20 @@ class BinanceSpotScanner:
             timestamp=timestamp,
         )
 
-    def _analyze_market(self, symbol: str, timeframe: str) -> str:
+    def _analyze_market(
+        self,
+        symbol: str,
+        timeframe: str,
+    ) -> str:
         if self.database.is_in_cooldown(symbol, timeframe):
             return "cooldown"
+
+        # Fail closed if Telegram becomes unavailable or disabled.
+        if not self._telegram_is_enabled():
+            self.logger.error(
+                "Telegram is disabled; signal processing blocked."
+            )
+            return "telegram_disabled"
 
         candles = self.market_data.get_ohlcv(
             symbol=symbol,
@@ -138,30 +207,31 @@ class BinanceSpotScanner:
             candle_time=enriched.index[-1],
         )
 
-        # Failed Telegram delivery must not trigger the 24-hour cooldown.
-        if self._telegram_is_enabled():
-            try:
-                sent = self.telegram.send_signal(detected, risk)
-            except Exception:
-                self.logger.exception(
-                    "Telegram delivery failed for %s %s",
-                    symbol,
-                    timeframe,
-                )
-                return "alert_failed"
+        # Save and start cooldown only after confirmed Telegram delivery.
+        try:
+            sent = self.telegram.send_signal(detected, risk)
 
-            if sent is False:
-                self.logger.error(
-                    "Telegram rejected signal for %s %s",
-                    symbol,
-                    timeframe,
-                )
-                return "alert_failed"
+        except Exception:
+            self.logger.exception(
+                "Telegram delivery failed for %s %s",
+                symbol,
+                timeframe,
+            )
+            return "alert_failed"
+
+        if sent is not True:
+            self.logger.error(
+                "Telegram did not confirm delivery for %s %s",
+                symbol,
+                timeframe,
+            )
+            return "alert_failed"
 
         self.database.save_signal(record)
 
         self.logger.info(
-            "%s signal saved: %s %s entry=%.8f stop=%.8f target=%.8f",
+            "%s signal saved: %s %s entry=%.8f "
+            "stop=%.8f target=%.8f",
             detected.side,
             symbol,
             timeframe,
@@ -252,7 +322,9 @@ class BinanceSpotScanner:
             try:
                 self.scan_once()
             except Exception:
-                self.logger.exception("Unexpected scan-cycle failure")
+                self.logger.exception(
+                    "Unexpected scan-cycle failure"
+                )
 
             elapsed = time.monotonic() - started
             wait_seconds = max(
@@ -277,18 +349,21 @@ class BinanceSpotScanner:
                     )
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
             return
 
         self._closed = True
 
         resources = (
-            ("telegram", self.telegram),
-            ("binance client", self.client),
-            ("database", self.database),
+            ("telegram", getattr(self, "telegram", None)),
+            ("binance client", getattr(self, "client", None)),
+            ("database", getattr(self, "database", None)),
         )
 
         for resource_name, resource in resources:
+            if resource is None:
+                continue
+
             try:
                 close = getattr(resource, "close", None)
 
