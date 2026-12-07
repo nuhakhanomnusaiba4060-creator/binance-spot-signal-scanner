@@ -1,5 +1,5 @@
 
-"""Regression tests for the scanner's EMA/RSI signal rules."""
+"""Regression tests for BUY-only EMA/RSI signal rules."""
 
 from __future__ import annotations
 
@@ -24,16 +24,38 @@ class SignalEngineRegressionTests(unittest.TestCase):
         previous_close: float = 100.0,
         current_close: float = 102.0,
         current_rsi: float = 60.0,
+        current_rvol: float = 1.5,
     ) -> pd.DataFrame:
-        return pd.DataFrame(
+        rows = 22
+
+        data = pd.DataFrame(
             {
-                "close": [previous_close, current_close],
-                "ema_9": [previous_fast, current_fast],
-                "ema_21": [previous_slow, current_slow],
-                "rsi_14": [50.0, current_rsi],
-                "atr_14": [2.0, 2.0],
-            }
+                "close": [100.0] * rows,
+                "ema_9": [99.0] * rows,
+                "ema_21": [100.0] * rows,
+                "rsi_14": [50.0] * rows,
+                "atr_14": [2.0] * rows,
+                "relative_volume": [1.5] * rows,
+            },
+            index=pd.date_range(
+                "2026-01-01",
+                periods=rows,
+                freq="5min",
+                tz="UTC",
+            ),
         )
+
+        data.iloc[-2, data.columns.get_loc("close")] = previous_close
+        data.iloc[-2, data.columns.get_loc("ema_9")] = previous_fast
+        data.iloc[-2, data.columns.get_loc("ema_21")] = previous_slow
+
+        data.iloc[-1, data.columns.get_loc("close")] = current_close
+        data.iloc[-1, data.columns.get_loc("ema_9")] = current_fast
+        data.iloc[-1, data.columns.get_loc("ema_21")] = current_slow
+        data.iloc[-1, data.columns.get_loc("rsi_14")] = current_rsi
+        data.iloc[-1, data.columns.get_loc("relative_volume")] = current_rvol
+
+        return data
 
     def detect(self, data: pd.DataFrame):
         return self.engine.detect_signal(
@@ -47,8 +69,9 @@ class SignalEngineRegressionTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(result.side, "BUY")
+        self.assertGreaterEqual(result.score, 7.0)
 
-    def test_valid_bearish_crossover_generates_sell(self) -> None:
+    def test_bearish_crossover_never_generates_sell(self) -> None:
         data = self.make_data(
             previous_fast=101.0,
             previous_slow=100.0,
@@ -59,10 +82,7 @@ class SignalEngineRegressionTests(unittest.TestCase):
             current_rsi=40.0,
         )
 
-        result = self.detect(data)
-
-        self.assertIsNotNone(result)
-        self.assertEqual(result.side, "SELL")
+        self.assertIsNone(self.detect(data))
 
     def test_no_crossover_does_not_generate_signal(self) -> None:
         data = self.make_data(
@@ -79,32 +99,13 @@ class SignalEngineRegressionTests(unittest.TestCase):
 
         self.assertIsNone(self.detect(data))
 
-    def test_sell_is_rejected_when_rsi_is_not_below_50(self) -> None:
-        data = self.make_data(
-            previous_fast=101.0,
-            previous_slow=100.0,
-            current_fast=99.0,
-            current_slow=100.0,
-            current_close=98.0,
-            current_rsi=50.0,
-        )
+    def test_rvol_below_required_score_does_not_generate_signal(self) -> None:
+        data = self.make_data(current_rvol=0.1)
 
         self.assertIsNone(self.detect(data))
 
     def test_buy_is_rejected_when_close_is_below_slow_ema(self) -> None:
         data = self.make_data(current_close=99.0)
-
-        self.assertIsNone(self.detect(data))
-
-    def test_sell_is_rejected_when_close_is_above_slow_ema(self) -> None:
-        data = self.make_data(
-            previous_fast=101.0,
-            previous_slow=100.0,
-            current_fast=99.0,
-            current_slow=100.0,
-            current_close=101.0,
-            current_rsi=40.0,
-        )
 
         self.assertIsNone(self.detect(data))
 
