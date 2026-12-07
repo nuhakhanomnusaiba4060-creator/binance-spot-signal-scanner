@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 
 from indicators import calculate_indicators
@@ -23,15 +24,31 @@ class CorePipelineIntegrationTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = Path(self.temp_dir.name) / "signals.db"
 
-        closes = [100.0] * 40 + [90.0] * 10 + [120.0]
+        # Construct a real price sequence that produces a bullish
+        # crossover while keeping RSI and the total score valid.
+        base_prices = (
+            [100.0] * 40
+            + list(np.linspace(99.9, 99.0, 10))
+        )
+        recovery_prices = [
+            99.2,
+            99.4,
+            99.6,
+            99.8,
+            100.0,
+            100.2,
+        ]
+        closes = base_prices + recovery_prices
+
+        volumes = [1000.0] * (len(closes) - 1) + [2000.0]
 
         self.market_data = pd.DataFrame(
             {
-                "open": [price - 0.5 for price in closes],
+                "open": [price - 0.2 for price in closes],
                 "high": [price + 1.0 for price in closes],
                 "low": [price - 1.0 for price in closes],
                 "close": closes,
-                "volume": [1000.0] * len(closes),
+                "volume": volumes,
             },
             index=pd.date_range(
                 "2026-01-01",
@@ -55,9 +72,9 @@ class CorePipelineIntegrationTests(unittest.TestCase):
             symbol="BTCUSDT",
             timeframe=timeframe,
             side="BUY",
-            entry_price=120.0,
-            stop_loss=118.5,
-            take_profit=122.0,
+            entry_price=100.2,
+            stop_loss=98.7,
+            take_profit=102.2,
             atr=1.0,
             timestamp=datetime.now(timezone.utc),
         )
@@ -76,6 +93,7 @@ class CorePipelineIntegrationTests(unittest.TestCase):
             "ema_21",
             "rsi_14",
             "atr_14",
+            "relative_volume",
         }
 
         self.assertTrue(required_columns.issubset(enriched.columns))
@@ -95,6 +113,7 @@ class CorePipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(detected.timeframe, "5m")
         self.assertEqual(detected.side, "BUY")
         self.assertGreater(detected.atr, 0)
+        self.assertGreaterEqual(detected.score, 7.0)
 
         risk_manager = RiskManager(
             stop_loss_multiplier=1.5,
@@ -104,7 +123,7 @@ class CorePipelineIntegrationTests(unittest.TestCase):
         risk = risk_manager.calculate(
             entry_price=detected.entry_price,
             atr=detected.atr,
-            side=detected.side,
+            side="BUY",
         )
 
         self.assertLess(risk.stop_loss, risk.entry_price)
