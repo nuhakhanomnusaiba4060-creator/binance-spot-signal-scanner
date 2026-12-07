@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -81,6 +82,8 @@ class Settings:
     # Risk management
     stop_loss_atr_multiplier: float = 1.5
     take_profit_atr_multiplier: float = 2.0
+    t2_atr_multiplier: float = 3.0
+    t3_atr_multiplier: float = 4.0
     cooldown_hours: int = 24
 
     # Telegram
@@ -135,6 +138,14 @@ class Settings:
 
             take_profit_atr_multiplier=_env_float(
                 "TAKE_PROFIT_ATR_MULTIPLIER", 2.0
+            ),
+
+            t2_atr_multiplier=_env_float(
+                "T2_ATR_MULTIPLIER", 3.0
+            ),
+
+            t3_atr_multiplier=_env_float(
+                "T3_ATR_MULTIPLIER", 4.0
             ),
 
             cooldown_hours=_env_int("COOLDOWN_HOURS", 24),
@@ -207,9 +218,12 @@ class Settings:
                 "KLINE_LIMIT must be at least 50."
             )
 
-        if self.request_timeout_seconds <= 0:
+        if (
+            not math.isfinite(self.request_timeout_seconds)
+            or self.request_timeout_seconds <= 0
+        ):
             raise ConfigError(
-                "REQUEST_TIMEOUT_SECONDS must be positive."
+                "REQUEST_TIMEOUT_SECONDS must be positive and finite."
             )
 
         if not 0 <= self.max_retries <= 10:
@@ -217,7 +231,10 @@ class Settings:
                 "MAX_RETRIES must be between 0 and 10."
             )
 
-        if self.retry_backoff_seconds < 0:
+        if (
+            not math.isfinite(self.retry_backoff_seconds)
+            or self.retry_backoff_seconds < 0
+        ):
             raise ConfigError(
                 "RETRY_BACKOFF_SECONDS cannot be negative."
             )
@@ -245,14 +262,26 @@ class Settings:
                 "RSI and ATR periods must be positive."
             )
 
-        if self.stop_loss_atr_multiplier <= 0:
-            raise ConfigError(
-                "STOP_LOSS_ATR_MULTIPLIER must be positive."
-            )
+        multipliers = {
+            "STOP_LOSS_ATR_MULTIPLIER": self.stop_loss_atr_multiplier,
+            "TAKE_PROFIT_ATR_MULTIPLIER": self.take_profit_atr_multiplier,
+            "T2_ATR_MULTIPLIER": self.t2_atr_multiplier,
+            "T3_ATR_MULTIPLIER": self.t3_atr_multiplier,
+        }
 
-        if self.take_profit_atr_multiplier <= 0:
+        for name, value in multipliers.items():
+            if not math.isfinite(value) or value <= 0:
+                raise ConfigError(
+                    f"{name} must be positive and finite."
+                )
+
+        if not (
+            self.take_profit_atr_multiplier
+            < self.t2_atr_multiplier
+            < self.t3_atr_multiplier
+        ):
             raise ConfigError(
-                "TAKE_PROFIT_ATR_MULTIPLIER must be positive."
+                "Target multipliers must satisfy T1 < T2 < T3."
             )
 
         if self.cooldown_hours <= 0:
