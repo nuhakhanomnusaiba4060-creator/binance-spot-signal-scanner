@@ -3,17 +3,15 @@ name: Binance Spot Scanner Tests and Auto Scan
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "2/5 * * * *"
 
   push:
     branches:
       - main
-      - v4-balanced-development
 
   pull_request:
     branches:
       - main
-      - v4-balanced-development
 
   workflow_dispatch:
     inputs:
