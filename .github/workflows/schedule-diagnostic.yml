@@ -1,0 +1,35 @@
+
+name: Schedule Diagnostic
+
+on:
+  schedule:
+    - cron: "3/5 * * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Check Automatic Schedule
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Report Trigger Details
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          CRON_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          echo "================================"
+          echo "SCHEDULE DIAGNOSTIC"
+          echo "================================"
+          echo "Event: $EVENT_NAME"
+          echo "Branch: $BRANCH_NAME"
+          echo "Cron: $CRON_SCHEDULE"
+          echo "UTC Time:"
+          date -u
+          echo "================================"
+          echo "Diagnostic completed successfully."
