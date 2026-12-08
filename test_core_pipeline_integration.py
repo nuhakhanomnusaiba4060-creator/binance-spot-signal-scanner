@@ -24,23 +24,31 @@ class CorePipelineIntegrationTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = Path(self.temp_dir.name) / "signals.db"
 
-        # Construct a real price sequence that produces a bullish
-        # crossover while keeping RSI and the total score valid.
+        # Construct a real price sequence that produces:
+        # - A bullish EMA 9/21 crossover.
+        # - RSI above 50.
+        # - Sufficient EMA momentum for a score >= 7.
+        # - Relative volume of approximately 2.0.
         base_prices = (
             [100.0] * 40
             + list(np.linspace(99.9, 99.0, 10))
         )
+
         recovery_prices = [
             99.2,
             99.4,
             99.6,
             99.8,
             100.0,
-            100.2,
+            102.5,
         ]
+
         closes = base_prices + recovery_prices
 
-        volumes = [1000.0] * (len(closes) - 1) + [2000.0]
+        volumes = (
+            [1000.0] * (len(closes) - 1)
+            + [2000.0]
+        )
 
         self.market_data = pd.DataFrame(
             {
@@ -96,19 +104,30 @@ class CorePipelineIntegrationTests(unittest.TestCase):
             "relative_volume",
         }
 
-        self.assertTrue(required_columns.issubset(enriched.columns))
+        self.assertTrue(
+            required_columns.issubset(enriched.columns)
+        )
+
         self.assertFalse(
-            enriched[list(required_columns)].iloc[-1].isna().any()
+            enriched[list(required_columns)]
+            .iloc[-1]
+            .isna()
+            .any()
         )
 
         engine = SignalEngine(rsi_threshold=50.0)
+
         detected = engine.detect_signal(
             data=enriched,
             symbol="BTCUSDT",
             timeframe="5m",
         )
 
-        self.assertIsNotNone(detected)
+        self.assertIsNotNone(
+            detected,
+            "Expected a BUY signal from the bullish crossover fixture.",
+        )
+
         self.assertEqual(detected.symbol, "BTCUSDT")
         self.assertEqual(detected.timeframe, "5m")
         self.assertEqual(detected.side, "BUY")
@@ -126,8 +145,16 @@ class CorePipelineIntegrationTests(unittest.TestCase):
             side="BUY",
         )
 
-        self.assertLess(risk.stop_loss, risk.entry_price)
-        self.assertGreater(risk.take_profit, risk.entry_price)
+        self.assertLess(
+            risk.stop_loss,
+            risk.entry_price,
+        )
+
+        self.assertGreater(
+            risk.take_profit,
+            risk.entry_price,
+        )
+
         self.assertAlmostEqual(
             risk.risk_reward_ratio,
             2.0 / 1.5,
@@ -151,11 +178,14 @@ class CorePipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(len(recent), 1)
 
     def test_cooldown_is_separate_for_each_timeframe(self) -> None:
-        self.database.save_signal(self._make_record("5m"))
+        self.database.save_signal(
+            self._make_record("5m")
+        )
 
         self.assertTrue(
             self.database.is_in_cooldown("BTCUSDT", "5m")
         )
+
         self.assertFalse(
             self.database.is_in_cooldown("BTCUSDT", "15m")
         )
