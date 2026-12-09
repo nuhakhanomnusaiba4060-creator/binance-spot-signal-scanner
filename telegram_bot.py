@@ -13,13 +13,15 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+MINIMUM_T1_RISK_REWARD_RATIO = 1.5
+
 
 class TelegramError(Exception):
     """Raised when Telegram notification fails."""
 
 
 class TelegramBot:
-    """Sends BUY signals and automatic scan reports."""
+    """Sends Bengali BUY signals and automatic scan reports."""
 
     API_BASE_URL = "https://api.telegram.org"
 
@@ -86,68 +88,78 @@ class TelegramBot:
         status: str = "COMPLETED",
         error_message: str | None = None,
     ) -> str:
-        """Format one complete scan-cycle summary."""
+        """Format one complete Bengali scan-cycle summary."""
 
         def count(key: str) -> int:
             try:
                 return max(0, int(stats.get(key, 0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
 
-        duration = max(0.0, float(duration_seconds))
+        duration = float(duration_seconds)
 
-        status = escape(str(status).upper())
+        if not math.isfinite(duration):
+            duration = 0.0
 
-        if status == "COMPLETED":
-            heading = "✅ SCAN COMPLETED"
-        elif status == "WARNING":
-            heading = "⚠️ SCAN WARNING"
+        duration = max(0.0, duration)
+
+        normalized_status = str(status).upper()
+
+        if normalized_status == "COMPLETED":
+            heading = "✅ স্ক্যান সম্পন্ন"
+            status_text = "সম্পন্ন"
+        elif normalized_status == "WARNING":
+            heading = "⚠️ সতর্কতাসহ স্ক্যান সম্পন্ন"
+            status_text = "সতর্কতা"
         else:
-            heading = "🔴 SCAN ERROR"
+            heading = "🔴 স্ক্যান ব্যর্থ"
+            status_text = "ব্যর্থ"
 
         message = (
-            f"<b>📊 BINANCE SPOT SCAN REPORT</b>\n"
+            "📊 <b>বাইন্যান্স স্পট স্ক্যান রিপোর্ট</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Status:</b> {heading}\n"
+            f"<b>অবস্থা:</b> {heading}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Total Symbols:</b> {count('symbols')}\n"
-            f"<b>Pairs Checked:</b> {count('pairs_checked')}\n"
-            f"<b>BUY Candidates:</b> {count('candidates')}\n"
-            f"<b>Signals Sent:</b> {count('signals')}\n"
+            f"<b>মোট কয়েন:</b> {count('symbols')}\n"
+            f"<b>যাচাই করা ট্রেডিং জোড়া:</b> {count('pairs_checked')}\n"
+            f"<b>ক্রয় প্রার্থী:</b> {count('candidates')}\n"
+            f"<b>পাঠানো সংকেত:</b> {count('signals')}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Cooldown:</b> {count('cooldown')}\n"
-            f"<b>Below Score:</b> {count('below_score')}\n"
-            f"<b>No Data:</b> {count('no_data')}\n"
-            f"<b>Errors:</b> {count('errors')}\n"
+            f"<b>কুলডাউনে থাকা:</b> {count('cooldown')}\n"
+            f"<b>ন্যূনতম স্কোরের নিচে:</b> {count('below_score')}\n"
+            f"<b>বাজারের তথ্য পাওয়া যায়নি:</b> {count('no_data')}\n"
+            f"<b>ত্রুটির সংখ্যা:</b> {count('errors')}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Scan Duration:</b> {duration:.1f} seconds\n"
+            f"<b>স্ক্যানের সময়:</b> {duration:.1f} সেকেন্ড\n"
         )
 
         if error_message:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"<b>Error:</b> {escape(str(error_message)[:500])}\n"
+                f"<b>ত্রুটির বিবরণ:</b> "
+                f"{escape(str(error_message)[:500])}\n"
             )
 
         if count("signals") > 0:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "🟢 BUY signal(s) successfully delivered."
+                "🟢 ক্রয় সংকেত সফলভাবে পাঠানো হয়েছে।"
             )
-        elif status == "COMPLETED":
+        elif normalized_status == "COMPLETED":
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "ℹ️ এই Scan-এ কোনো BUY Signal পাওয়া যায়নি।"
+                "ℹ️ এই স্ক্যানে কোনো ক্রয় সংকেত পাওয়া যায়নি।"
             )
-        elif status == "WARNING":
+        elif normalized_status == "WARNING":
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "⚠️ Scan সম্পন্ন হয়েছে, তবে প্রয়োজনীয় Market Data পাওয়া যায়নি।"
+                "⚠️ স্ক্যান সম্পন্ন হয়েছে, তবে কিছু বাজারের তথ্য পাওয়া যায়নি "
+                "অথবা কিছু ত্রুটি ঘটেছে।"
             )
         else:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "🔴 Scan সম্পূর্ণভাবে সফল হয়নি।"
+                "🔴 স্ক্যান সম্পূর্ণভাবে সফল হয়নি।"
             )
 
         return message
@@ -159,7 +171,7 @@ class TelegramBot:
         status: str = "COMPLETED",
         error_message: str | None = None,
     ) -> bool:
-        """Send scan report independently of BUY signal delivery."""
+        """Send Bengali scan report independently of BUY signal delivery."""
 
         report = self.format_scan_report(
             stats=stats,
@@ -172,15 +184,19 @@ class TelegramBot:
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
+        """Format a complete Bengali BUY signal."""
+
         side = str(getattr(signal, "side", "")).upper()
 
         if side != "BUY":
-            raise ValueError("This scanner sends BUY signals only.")
+            raise ValueError("শুধু ক্রয় সংকেত পাঠানো যাবে।")
 
         def number(value: Any, precision: int = 8) -> str:
             numeric = float(value)
+
             if not math.isfinite(numeric):
-                raise ValueError("Signal contains a non-finite number.")
+                raise ValueError("সংকেতে অবৈধ সংখ্যার তথ্য রয়েছে।")
+
             return f"{numeric:.{precision}g}"
 
         entry = float(risk.entry_price)
@@ -192,11 +208,12 @@ class TelegramBot:
 
         if t2_value is None or t3_value is None:
             raise ValueError(
-                "Risk data must contain T1, T2 and T3."
+                "ঝুঁকি ব্যবস্থাপনার তথ্যে T1, T2 ও T3 থাকতে হবে।"
             )
 
         t2 = float(t2_value)
         t3 = float(t3_value)
+
         atr = float(
             risk.atr if hasattr(risk, "atr") else signal.atr
         )
@@ -205,10 +222,10 @@ class TelegramBot:
             math.isfinite(value) and value > 0
             for value in (entry, stop, t1, t2, t3, atr)
         ):
-            raise ValueError("Invalid risk level in signal.")
+            raise ValueError("সংকেতের মূল্য বা ATR-এর তথ্য অবৈধ।")
 
         if not stop < entry < t1 < t2 < t3:
-            raise ValueError("Invalid BUY risk-level ordering.")
+            raise ValueError("ক্রয় সংকেতের মূল্যগুলোর ক্রম সঠিক নয়।")
 
         stop_distance = entry - stop
 
@@ -221,6 +238,15 @@ class TelegramBot:
         t2_pct, t2_rr = target_metrics(t2)
         t3_pct, t3_rr = target_metrics(t3)
 
+        if (
+            not math.isfinite(t1_rr)
+            or t1_rr < MINIMUM_T1_RISK_REWARD_RATIO - 1e-9
+        ):
+            raise ValueError(
+                "T1-এর ঝুঁকি-লাভ অনুপাত ১:১.৫-এর কম। "
+                "এই ক্রয় সংকেত পাঠানো যাবে না।"
+            )
+
         stop_distance_pct = stop_distance / entry * 100
 
         symbol = escape(str(signal.symbol).upper())
@@ -231,45 +257,47 @@ class TelegramBot:
         rvol = float(getattr(signal, "relative_volume", 0.0))
 
         rvol_text = (
-            f"{number(rvol, 4)}x"
+            f"{number(rvol, 4)} গুণ"
             if math.isfinite(rvol) and rvol > 0
             else "তথ্য পাওয়া যায়নি"
         )
 
         return (
-            "🟢 <b>BINANCE SPOT BUY SIGNAL</b>\n"
+            "🟢 <b>বাইন্যান্স স্পট ক্রয় সংকেত</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Pair:</b> {symbol}\n"
-            f"<b>Timeframe:</b> {timeframe}\n"
-            f"<b>Ranking Score:</b> {number(score, 3)}/10\n"
+            f"<b>কয়েন জোড়া:</b> {symbol}\n"
+            f"<b>সময়কাল:</b> {timeframe}\n"
+            f"<b>মূল্যায়ন স্কোর:</b> {number(score, 3)}/10\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Entry:</b> {number(entry)}\n"
-            f"<b>Stop Loss:</b> {number(stop)}\n"
-            f"<b>SL Distance:</b> {number(stop_distance_pct, 4)}%\n"
+            f"<b>প্রবেশমূল্য:</b> {number(entry)}\n"
+            f"<b>ক্ষতি সীমা:</b> {number(stop)}\n"
+            f"<b>ক্ষতি সীমার দূরত্ব:</b> {number(stop_distance_pct, 4)}%\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>T1 (2 ATR):</b> {number(t1)}\n"
-            f"<b>T1 Price Move:</b> +{number(t1_pct, 4)}%\n"
-            f"<b>T1 R:R:</b> 1:{number(t1_rr, 4)}\n"
+            f"<b>প্রথম লক্ষ্য (২.২৫ ATR):</b> {number(t1)}\n"
+            f"<b>প্রথম লক্ষ্যে সম্ভাব্য মূল্য পরিবর্তন:</b> +{number(t1_pct, 4)}%\n"
+            f"<b>প্রথম লক্ষ্যের ঝুঁকি-লাভ অনুপাত:</b> ১:{number(t1_rr, 4)}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>T2 (3 ATR):</b> {number(t2)}\n"
-            f"<b>T2 Price Move:</b> +{number(t2_pct, 4)}%\n"
-            f"<b>T2 R:R:</b> 1:{number(t2_rr, 4)}\n"
+            f"<b>দ্বিতীয় লক্ষ্য (৩ ATR):</b> {number(t2)}\n"
+            f"<b>দ্বিতীয় লক্ষ্যে সম্ভাব্য মূল্য পরিবর্তন:</b> +{number(t2_pct, 4)}%\n"
+            f"<b>দ্বিতীয় লক্ষ্যের ঝুঁকি-লাভ অনুপাত:</b> ১:{number(t2_rr, 4)}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>T3 (4 ATR):</b> {number(t3)}\n"
-            f"<b>T3 Price Move:</b> +{number(t3_pct, 4)}%\n"
-            f"<b>T3 R:R:</b> 1:{number(t3_rr, 4)}\n"
+            f"<b>তৃতীয় লক্ষ্য (৪ ATR):</b> {number(t3)}\n"
+            f"<b>তৃতীয় লক্ষ্যে সম্ভাব্য মূল্য পরিবর্তন:</b> +{number(t3_pct, 4)}%\n"
+            f"<b>তৃতীয় লক্ষ্যের ঝুঁকি-লাভ অনুপাত:</b> ১:{number(t3_rr, 4)}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"<b>ATR 14:</b> {number(atr)}\n"
-            f"<b>RSI 14:</b> {number(rsi, 4)}\n"
-            f"<b>Relative Volume:</b> {rvol_text}\n"
+            f"<b>ATR (১৪):</b> {number(atr)}\n"
+            f"<b>RSI (১৪):</b> {number(rsi, 4)}\n"
+            f"<b>আপেক্ষিক লেনদেনের পরিমাণ:</b> {rvol_text}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "<b>Strategy:</b> EMA 9/21 + RSI BUY Crossover\n"
-            "<b>Ranking:</b> RSI 30% | EMA Momentum 40% | RVOL 30%\n"
-            "<b>Minimum Score:</b> 7.0/10\n"
+            "<b>কৌশল:</b> EMA ৯/২১ + RSI ক্রয় ক্রসওভার\n"
+            "<b>স্কোর বণ্টন:</b> RSI ৩০% | EMA গতি ৪০% | আপেক্ষিক লেনদেন ৩০%\n"
+            "<b>সর্বনিম্ন স্কোর:</b> ৭.০/১০\n"
+            "<b>প্রথম লক্ষ্যের সর্বনিম্ন ঝুঁকি-লাভ অনুপাত:</b> ১:১.৫\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "<i>Targets are ATR-based estimates, not guaranteed executions.</i>\n"
-            "<i>Investment size and net profit are not calculated.</i>\n"
-            "<i>Spot only. No Futures, Margin or automatic orders.</i>"
+            "<i>লক্ষ্যমাত্রাগুলো ATR-ভিত্তিক আনুমানিক হিসাব; "
+            "এগুলো নিশ্চিতভাবে অর্জিত হবে না।</i>\n"
+            "<i>বিনিয়োগের পরিমাণ ও ফি বাদে প্রকৃত লাভের হিসাব এতে নেই।</i>\n"
+            "<i>শুধু স্পট লেনদেন। ফিউচার, মার্জিন বা স্বয়ংক্রিয় অর্ডার নেই।</i>"
         )
 
     def send_signal(self, signal: Any, risk: Any) -> bool:
