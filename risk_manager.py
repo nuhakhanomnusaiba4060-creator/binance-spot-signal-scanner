@@ -10,6 +10,8 @@ import math
 
 SignalSide = Literal["BUY", "SELL"]
 
+MINIMUM_T1_RISK_REWARD_RATIO = 1.5
+
 
 @dataclass(frozen=True, slots=True)
 class RiskLevels:
@@ -47,7 +49,7 @@ class RiskManager:
     def __init__(
         self,
         stop_loss_multiplier: float = 1.5,
-        take_profit_multiplier: float = 2.0,
+        take_profit_multiplier: float = 2.25,
         t2_multiplier: float = 3.0,
         t3_multiplier: float = 4.0,
     ) -> None:
@@ -70,6 +72,17 @@ class RiskManager:
         ):
             raise ValueError(
                 "Target multipliers must satisfy T1 < T2 < T3."
+            )
+
+        minimum_t1_multiplier = (
+            stop_loss_multiplier
+            * MINIMUM_T1_RISK_REWARD_RATIO
+        )
+
+        if take_profit_multiplier < minimum_t1_multiplier:
+            raise ValueError(
+                "T1 risk/reward ratio must be at least 1:1.5. "
+                "Increase T1 multiplier or reduce stop-loss multiplier."
             )
 
         self.stop_loss_multiplier = float(stop_loss_multiplier)
@@ -123,6 +136,14 @@ class RiskManager:
             )
 
         risk_reward_ratio = t1_distance / stop_distance
+
+        if (
+            not math.isfinite(risk_reward_ratio)
+            or risk_reward_ratio < MINIMUM_T1_RISK_REWARD_RATIO
+        ):
+            raise ValueError(
+                "T1 risk/reward ratio is below the minimum 1:1.5."
+            )
 
         return RiskLevels(
             entry_price=entry_price,
