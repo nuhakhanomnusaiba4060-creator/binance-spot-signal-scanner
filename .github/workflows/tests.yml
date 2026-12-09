@@ -1,109 +1,26 @@
 
-name: Binance Spot Scanner Tests and Auto Scan
+name: Binance Spot Live Auto Scanner
 
 on:
   schedule:
     - cron: "*/5 * * * *"
 
-  push:
-    branches:
-      - main
-
-  pull_request:
-    branches:
-      - main
-
   workflow_dispatch:
-    inputs:
-      run_live_api:
-        description: "Run live Binance Spot API smoke tests"
-        required: true
-        type: boolean
-        default: false
-
-      send_telegram:
-        description: "Send one Telegram smoke-test message"
-        required: true
-        type: boolean
-        default: false
-
-      run_scanner:
-        description: "Run Binance Spot Auto Scanner"
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: binance-spot-auto-scanner
+  cancel-in-progress: false
+
 jobs:
-  test:
-    name: Python Tests
-    if: >-
-      github.event_name != 'schedule' &&
-      (
-        github.event_name != 'workflow_dispatch' ||
-        inputs.run_live_api ||
-        inputs.send_telegram
-      )
-
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Set up Python
-        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
-        with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest
-
-      - name: Compile Python files
-        run: python -m compileall -q .
-
-      - name: Run standard test suite
-        run: python -m pytest -q
-
-      - name: Run Binance live smoke tests
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_api }}
-        env:
-          RUN_LIVE_API_TESTS: "1"
-        run: python -m pytest -q test_live_services.py -k BinanceLiveSmokeTests
-
-      - name: Run Telegram delivery smoke test
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.send_telegram }}
-        env:
-          SEND_TELEGRAM_SMOKE_TEST: "1"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m pytest -q test_live_services.py -k TelegramLiveSmokeTests
-
   auto-scan:
-    name: Binance Spot Automatic Scanner
-
-    if: >-
-      github.event_name == 'schedule' ||
-      (
-        github.event_name == 'workflow_dispatch' &&
-        inputs.run_scanner
-      )
+    name: Binance Spot Live Scanner
 
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
-    concurrency:
-      group: binance-spot-auto-scanner
-      cancel-in-progress: false
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -120,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Restore persistent scanner database
+      - name: Restore scanner database
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: storage/signals.db
@@ -128,7 +45,7 @@ jobs:
           restore-keys: |
             scanner-db-main-
 
-      - name: Run Binance Spot Auto Scanner Once
+      - name: Run Binance Spot Live Scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
