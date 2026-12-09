@@ -1,7 +1,7 @@
 
 """Main application entry point for Binance Spot Signal Scanner.
 
-Version: 1.2.0
+Version: 1.3.0
 
 Features:
 - Binance Spot USDT BUY-only scanning.
@@ -10,8 +10,9 @@ Features:
 - Maximum four BUY alerts per scan.
 - ATR-based SL, T1, T2 and T3.
 - Database cooldown starts only after confirmed Telegram delivery.
-- Telegram-disabled mode still performs market scanning.
-- Robust scan-cycle statistics and per-pair error handling.
+- Telegram scan report after every scan attempt.
+- Scan statistics and duration reporting.
+- Per-pair error handling.
 - No automatic order execution.
 """
 
@@ -70,8 +71,7 @@ class BinanceSpotScanner:
 
         if not token or not chat_id:
             raise ConfigError(
-                "Telegram credentials are required by the current "
-                "application configuration. Set both "
+                "Telegram credentials are required. Set both "
                 "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
             )
 
@@ -133,7 +133,7 @@ class BinanceSpotScanner:
         self._candidate_results: list[dict[str, Any]] = []
 
     def _telegram_is_enabled(self) -> bool:
-        """Respect both application settings and bot availability."""
+        """Respect application settings and bot availability."""
 
         settings = getattr(self, "settings", None)
         telegram = getattr(self, "telegram", None)
@@ -141,7 +141,6 @@ class BinanceSpotScanner:
         if settings is None or telegram is None:
             return False
 
-        # An explicit False in configuration always disables delivery.
         configured_enabled = getattr(
             settings,
             "telegram_enabled",
@@ -151,31 +150,58 @@ class BinanceSpotScanner:
         if configured_enabled is False:
             return False
 
-        token = getattr(
-            settings,
-            "telegram_bot_token",
-            None,
-        )
-        chat_id = getattr(
-            settings,
-            "telegram_chat_id",
-            None,
-        )
+        token = getattr(settings, "telegram_bot_token", None)
+        chat_id = getattr(settings, "telegram_chat_id", None)
 
         if not token or not chat_id:
             return False
 
-        # Respect an explicitly disabled Telegram client.
-        bot_enabled = getattr(
-            telegram,
-            "enabled",
-            None,
-        )
-
-        if bot_enabled is False:
+        if getattr(telegram, "enabled", None) is False:
             return False
 
         return True
+
+    def _send_scan_report(
+        self,
+        stats: dict[str, int],
+        duration_seconds: float,
+        status: str,
+        error_message: str | None = None,
+    ) -> bool:
+        """Send a report independently of BUY signal notifications."""
+
+        telegram = getattr(self, "telegram", None)
+
+        if telegram is None or getattr(telegram, "enabled", False) is False:
+            self.logger.error(
+                "Telegram scan report could not be sent: bot disabled."
+            )
+            return False
+
+        try:
+            sent = telegram.send_scan_report(
+                stats=stats,
+                duration_seconds=duration_seconds,
+                status=status,
+                error_message=error_message,
+            )
+
+            if sent is not True:
+                self.logger.error(
+                    "Telegram scan report delivery was not confirmed."
+                )
+                return False
+
+            self.logger.info(
+                "Telegram scan report delivered successfully."
+            )
+            return True
+
+        except Exception:
+            self.logger.exception(
+                "Failed to send Telegram scan report."
+            )
+            return False
 
     @staticmethod
     def _database_signal(
@@ -216,8 +242,7 @@ class BinanceSpotScanner:
 
         if not self._telegram_is_enabled():
             self.logger.warning(
-                "Telegram disabled; BUY signal was detected "
-                "but not delivered or saved."
+                "Telegram disabled; BUY signal detected but not delivered."
             )
             return "telegram_disabled"
 
@@ -229,13 +254,12 @@ class BinanceSpotScanner:
 
             if sent is not True:
                 self.logger.error(
-                    "Telegram did not confirm delivery for %s %s",
+                    "Telegram delivery not confirmed for %s %s",
                     detected.symbol,
                     detected.timeframe,
                 )
                 return "alert_failed"
 
-            # Cooldown starts only after confirmed Telegram delivery.
             self.database.save_signal(record)
 
             self.logger.info(
@@ -266,10 +290,7 @@ class BinanceSpotScanner:
     ) -> str:
         """Analyze one symbol/timeframe and return a status string."""
 
-        if self.database.is_in_cooldown(
-            symbol,
-            timeframe,
-        ):
+        if self.database.is_in_cooldown(symbol, timeframe):
             return "cooldown"
 
         candles = self.market_data.get_ohlcv(
@@ -307,8 +328,6 @@ class BinanceSpotScanner:
             None,
         )
 
-        # Real SignalEngine signals always carry a score.
-        # Missing score is tolerated for legacy integration mocks.
         if detected_score is not None:
             if float(detected_score) < MINIMUM_RANKING_SCORE:
                 return "below_score"
@@ -331,15 +350,10 @@ class BinanceSpotScanner:
             "record": record,
         }
 
-        if getattr(
-            self,
-            "_collecting_candidates",
-            False,
-        ):
+        if getattr(self, "_collecting_candidates", False):
             self._candidate_results.append(candidate)
             return "candidate"
 
-        # Preserve direct-call behavior.
         return self._deliver_candidate(candidate)
 
     @staticmethod
@@ -354,7 +368,9 @@ class BinanceSpotScanner:
         )
 
     def scan_once(self) -> dict[str, int]:
-        """Run one complete scan, then deliver the highest-ranked BUYs."""
+        """Run one scan and always attempt to send its summary report."""
+
+        started = time.monotonic()
 
         stats = {
             "symbols": 0,
@@ -367,106 +383,134 @@ class BinanceSpotScanner:
             "errors": 0,
         }
 
-        # Telegram status must never prevent market scanning.
-        symbols = self.client.get_usdt_symbols()
-
-        if not symbols:
-            self.logger.warning(
-                "Binance returned no eligible USDT spot symbols."
-            )
-            return stats
-
-        stats["symbols"] = len(symbols)
+        status = "COMPLETED"
+        error_message: str | None = None
 
         self._candidate_results = []
         self._collecting_candidates = True
 
         try:
-            for symbol in symbols:
-                if getattr(self, "_stop_requested", False):
-                    break
+            symbols = self.client.get_usdt_symbols()
 
-                for timeframe in self.settings.timeframes:
-                    if getattr(self, "_stop_requested", False):
+            if not symbols:
+                status = "WARNING"
+                error_message = "Binance returned no eligible USDT Spot symbols."
+
+                self.logger.warning(
+                    "Binance returned no eligible USDT spot symbols."
+                )
+
+            else:
+                stats["symbols"] = len(symbols)
+
+                for symbol in symbols:
+                    if self._stop_requested:
                         break
 
-                    stats["pairs_checked"] += 1
+                    for timeframe in self.settings.timeframes:
+                        if self._stop_requested:
+                            break
 
-                    try:
-                        outcome = self._analyze_market(
-                            symbol,
-                            timeframe,
-                        )
+                        stats["pairs_checked"] += 1
 
-                        if outcome == "cooldown":
-                            stats["cooldown"] += 1
+                        try:
+                            outcome = self._analyze_market(
+                                symbol,
+                                timeframe,
+                            )
 
-                        elif outcome == "below_score":
-                            stats["below_score"] += 1
+                            if outcome == "cooldown":
+                                stats["cooldown"] += 1
 
-                        elif outcome == "no_data":
-                            stats["no_data"] += 1
+                            elif outcome == "below_score":
+                                stats["below_score"] += 1
 
-                        elif outcome == "signal":
-                            # Backward compatibility for scan-cycle
-                            # tests and callers using mocked methods.
+                            elif outcome == "no_data":
+                                stats["no_data"] += 1
+
+                            elif outcome == "signal":
+                                stats["signals"] += 1
+
+                        except Exception:
+                            stats["errors"] += 1
+
+                            self.logger.exception(
+                                "Analysis failed for %s %s",
+                                symbol,
+                                timeframe,
+                            )
+
+                candidates = list(self._candidate_results)
+
+                candidates.sort(
+                    key=self._candidate_sort_key,
+                    reverse=True,
+                )
+
+                stats["candidates"] = len(candidates)
+
+                if self._telegram_is_enabled():
+                    selected = candidates[:MAX_SIGNALS_PER_SCAN]
+
+                    for candidate in selected:
+                        if self._stop_requested:
+                            break
+
+                        result = self._deliver_candidate(candidate)
+
+                        if result == "signal":
                             stats["signals"] += 1
 
-                    except Exception:
-                        stats["errors"] += 1
-                        self.logger.exception(
-                            "Analysis failed for %s %s",
-                            symbol,
-                            timeframe,
-                        )
+                        elif result == "alert_failed":
+                            stats["errors"] += 1
+
+                if self._stop_requested:
+                    status = "WARNING"
+                    error_message = "Scan stopped before all pairs were checked."
+
+                elif stats["errors"] > 0:
+                    status = "WARNING"
+                    error_message = (
+                        "One or more analysis or signal delivery errors occurred."
+                    )
+
+        except Exception as exc:
+            status = "ERROR"
+            stats["errors"] += 1
+            error_message = str(exc)[:500]
+
+            self.logger.exception(
+                "Unexpected scan-cycle failure."
+            )
 
         finally:
             self._collecting_candidates = False
 
-        candidates = list(
-            getattr(
-                self,
-                "_candidate_results",
-                [],
+            duration = time.monotonic() - started
+
+            self.logger.info(
+                "Scan complete: symbols=%d checked=%d candidates=%d "
+                "sent=%d cooldown=%d below_score=%d no_data=%d errors=%d "
+                "status=%s duration=%.1fs",
+                stats["symbols"],
+                stats["pairs_checked"],
+                stats["candidates"],
+                stats["signals"],
+                stats["cooldown"],
+                stats["below_score"],
+                stats["no_data"],
+                stats["errors"],
+                status,
+                duration,
             )
-        )
 
-        candidates.sort(
-            key=self._candidate_sort_key,
-            reverse=True,
-        )
-
-        stats["candidates"] = len(candidates)
-
-        # No delivery attempt is made when Telegram is disabled.
-        # The market scan and candidate ranking still complete.
-        if self._telegram_is_enabled():
-            selected = candidates[:MAX_SIGNALS_PER_SCAN]
-
-            for candidate in selected:
-                if getattr(self, "_stop_requested", False):
-                    break
-
-                result = self._deliver_candidate(candidate)
-
-                if result == "signal":
-                    stats["signals"] += 1
-
-                elif result == "alert_failed":
-                    stats["errors"] += 1
-
-        self.logger.info(
-            "Scan complete: symbols=%d checked=%d candidates=%d "
-            "sent=%d cooldown=%d below_score=%d no_data=%d errors=%d",
-            stats["symbols"],
-            stats["pairs_checked"],
-            stats["candidates"],
-            stats["signals"],
-            stats["cooldown"],
-            stats["below_score"],
-            stats["no_data"],
-            stats["errors"],
-        )
+            # Every scan attempts exactly one summary report.
+            self._send_scan_report(
+                stats=stats,
+                duration_seconds=duration,
+                status=status,
+                error_message=error_message,
+            )
 
         return stats
 
@@ -488,7 +532,7 @@ class BinanceSpotScanner:
 
             except Exception:
                 self.logger.exception(
-                    "Unexpected scan-cycle failure"
+                    "Unexpected scan-cycle failure outside scan_once."
                 )
 
             elapsed = time.monotonic() - started
@@ -532,11 +576,7 @@ class BinanceSpotScanner:
                 continue
 
             try:
-                close = getattr(
-                    resource,
-                    "close",
-                    None,
-                )
+                close = getattr(resource, "close", None)
 
                 if callable(close):
                     close()
