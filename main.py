@@ -1,12 +1,13 @@
 
 """Main application entry point for Binance Spot Signal Scanner.
 
-Version: 1.3.0
+Version: 1.4.0
 
 Features:
 - Binance Spot USDT BUY-only scanning.
 - Original EMA/RSI entry rules preserved.
 - Candidate ranking before Telegram delivery.
+- Minimum T1 risk/reward ratio of 1:1.5.
 - Maximum four BUY alerts per scan.
 - ATR-based SL, T1, T2 and T3.
 - Database cooldown starts only after confirmed Telegram delivery.
@@ -18,6 +19,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 import os
 import signal as system_signal
 import time
@@ -40,6 +42,7 @@ from telegram_bot import TelegramBot
 
 MAX_SIGNALS_PER_SCAN = 4
 MINIMUM_RANKING_SCORE = 7.0
+MINIMUM_T1_RISK_REWARD_RATIO = 1.5
 
 
 class BinanceSpotScanner:
@@ -227,6 +230,44 @@ class BinanceSpotScanner:
             timestamp=timestamp,
         )
 
+    @staticmethod
+    def _has_minimum_t1_risk_reward(risk: Any) -> bool:
+        """Return True only when BUY T1 gross R:R is at least 1:1.5."""
+
+        try:
+            entry = float(risk.entry_price)
+            stop = float(risk.stop_loss)
+
+            t1_value = getattr(risk, "t1", None)
+            if t1_value is None:
+                t1_value = getattr(risk, "take_profit")
+
+            t1 = float(t1_value)
+
+            values = (entry, stop, t1)
+
+            if not all(math.isfinite(value) for value in values):
+                return False
+
+            if not (0 < stop < entry < t1):
+                return False
+
+            risk_distance = entry - stop
+            reward_distance = t1 - entry
+
+            if risk_distance <= 0:
+                return False
+
+            ratio = reward_distance / risk_distance
+
+            return (
+                math.isfinite(ratio)
+                and ratio >= MINIMUM_T1_RISK_REWARD_RATIO - 1e-9
+            )
+
+        except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+            return False
+
     def _deliver_candidate(
         self,
         candidate: dict[str, Any],
@@ -239,6 +280,14 @@ class BinanceSpotScanner:
 
         if detected.side != "BUY":
             return "not_buy"
+
+        if not self._has_minimum_t1_risk_reward(risk):
+            self.logger.warning(
+                "BUY signal rejected: T1 R:R below 1:1.5 for %s %s",
+                detected.symbol,
+                detected.timeframe,
+            )
+            return "below_risk_reward"
 
         if not self._telegram_is_enabled():
             self.logger.warning(
@@ -338,6 +387,10 @@ class BinanceSpotScanner:
             side="BUY",
         )
 
+        # Reject weak T1 risk/reward before candidate ranking.
+        if not self._has_minimum_t1_risk_reward(risk):
+            return "below_risk_reward"
+
         record = self._database_signal(
             signal=detected,
             risk=risk,
@@ -379,6 +432,7 @@ class BinanceSpotScanner:
             "signals": 0,
             "cooldown": 0,
             "below_score": 0,
+            "below_risk_reward": 0,
             "no_data": 0,
             "errors": 0,
         }
@@ -394,7 +448,9 @@ class BinanceSpotScanner:
 
             if not symbols:
                 status = "WARNING"
-                error_message = "Binance returned no eligible USDT Spot symbols."
+                error_message = (
+                    "Binance থেকে যোগ্য USDT Spot কয়েনের তালিকা পাওয়া যায়নি।"
+                )
 
                 self.logger.warning(
                     "Binance returned no eligible USDT spot symbols."
@@ -424,6 +480,9 @@ class BinanceSpotScanner:
 
                             elif outcome == "below_score":
                                 stats["below_score"] += 1
+
+                            elif outcome == "below_risk_reward":
+                                stats["below_risk_reward"] += 1
 
                             elif outcome == "no_data":
                                 stats["no_data"] += 1
@@ -461,17 +520,22 @@ class BinanceSpotScanner:
                         if result == "signal":
                             stats["signals"] += 1
 
+                        elif result == "below_risk_reward":
+                            stats["below_risk_reward"] += 1
+
                         elif result == "alert_failed":
                             stats["errors"] += 1
 
                 if self._stop_requested:
                     status = "WARNING"
-                    error_message = "Scan stopped before all pairs were checked."
+                    error_message = (
+                        "সব ট্রেডিং জোড়া যাচাই করার আগেই স্ক্যান বন্ধ হয়েছে।"
+                    )
 
                 elif stats["errors"] > 0:
                     status = "WARNING"
                     error_message = (
-                        "One or more analysis or signal delivery errors occurred."
+                        "এক বা একাধিক কয়েন বিশ্লেষণ অথবা সিগন্যাল পাঠাতে সমস্যা হয়েছে।"
                     )
 
         except Exception as exc:
@@ -490,21 +554,21 @@ class BinanceSpotScanner:
 
             self.logger.info(
                 "Scan complete: symbols=%d checked=%d candidates=%d "
-                "sent=%d cooldown=%d below_score=%d no_data=%d errors=%d "
-                "status=%s duration=%.1fs",
+                "sent=%d cooldown=%d below_score=%d below_rr=%d "
+                "no_data=%d errors=%d status=%s duration=%.1fs",
                 stats["symbols"],
                 stats["pairs_checked"],
                 stats["candidates"],
                 stats["signals"],
                 stats["cooldown"],
                 stats["below_score"],
+                stats["below_risk_reward"],
                 stats["no_data"],
                 stats["errors"],
                 status,
                 duration,
             )
 
-            # Every scan attempts exactly one summary report.
             self._send_scan_report(
                 stats=stats,
                 duration_seconds=duration,
