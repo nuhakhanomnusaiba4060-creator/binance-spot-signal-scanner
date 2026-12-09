@@ -19,7 +19,7 @@ class TelegramError(Exception):
 
 
 class TelegramBot:
-    """Sends formatted BUY-only Spot signal notifications."""
+    """Sends BUY signals and automatic scan reports."""
 
     API_BASE_URL = "https://api.telegram.org"
 
@@ -63,6 +63,7 @@ class TelegramBot:
                 timeout=self.timeout,
             )
             response.raise_for_status()
+
             result: dict[str, Any] = response.json()
 
             if not result.get("ok"):
@@ -77,6 +78,97 @@ class TelegramBot:
             raise TelegramError(
                 f"Telegram request failed: {exc}"
             ) from exc
+
+    @staticmethod
+    def format_scan_report(
+        stats: dict[str, int],
+        duration_seconds: float,
+        status: str = "COMPLETED",
+        error_message: str | None = None,
+    ) -> str:
+        """Format one complete scan-cycle summary."""
+
+        def count(key: str) -> int:
+            try:
+                return max(0, int(stats.get(key, 0)))
+            except (TypeError, ValueError):
+                return 0
+
+        duration = max(0.0, float(duration_seconds))
+
+        status = escape(str(status).upper())
+
+        if status == "COMPLETED":
+            heading = "✅ SCAN COMPLETED"
+        elif status == "WARNING":
+            heading = "⚠️ SCAN WARNING"
+        else:
+            heading = "🔴 SCAN ERROR"
+
+        message = (
+            f"<b>📊 BINANCE SPOT SCAN REPORT</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Status:</b> {heading}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Total Symbols:</b> {count('symbols')}\n"
+            f"<b>Pairs Checked:</b> {count('pairs_checked')}\n"
+            f"<b>BUY Candidates:</b> {count('candidates')}\n"
+            f"<b>Signals Sent:</b> {count('signals')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Cooldown:</b> {count('cooldown')}\n"
+            f"<b>Below Score:</b> {count('below_score')}\n"
+            f"<b>No Data:</b> {count('no_data')}\n"
+            f"<b>Errors:</b> {count('errors')}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Scan Duration:</b> {duration:.1f} seconds\n"
+        )
+
+        if error_message:
+            message += (
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Error:</b> {escape(str(error_message)[:500])}\n"
+            )
+
+        if count("signals") > 0:
+            message += (
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🟢 BUY signal(s) successfully delivered."
+            )
+        elif status == "COMPLETED":
+            message += (
+                "━━━━━━━━━━━━━━━━━━\n"
+                "ℹ️ এই Scan-এ কোনো BUY Signal পাওয়া যায়নি।"
+            )
+        elif status == "WARNING":
+            message += (
+                "━━━━━━━━━━━━━━━━━━\n"
+                "⚠️ Scan সম্পন্ন হয়েছে, তবে প্রয়োজনীয় Market Data পাওয়া যায়নি।"
+            )
+        else:
+            message += (
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🔴 Scan সম্পূর্ণভাবে সফল হয়নি।"
+            )
+
+        return message
+
+    def send_scan_report(
+        self,
+        stats: dict[str, int],
+        duration_seconds: float,
+        status: str = "COMPLETED",
+        error_message: str | None = None,
+    ) -> bool:
+        """Send scan report independently of BUY signal delivery."""
+
+        report = self.format_scan_report(
+            stats=stats,
+            duration_seconds=duration_seconds,
+            status=status,
+            error_message=error_message,
+        )
+
+        return self.send_message(report)
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
@@ -105,7 +197,9 @@ class TelegramBot:
 
         t2 = float(t2_value)
         t3 = float(t3_value)
-        atr = float(risk.atr if hasattr(risk, "atr") else signal.atr)
+        atr = float(
+            risk.atr if hasattr(risk, "atr") else signal.atr
+        )
 
         if not all(
             math.isfinite(value) and value > 0
@@ -179,7 +273,9 @@ class TelegramBot:
         )
 
     def send_signal(self, signal: Any, risk: Any) -> bool:
-        return self.send_message(self.format_signal(signal, risk))
+        return self.send_message(
+            self.format_signal(signal, risk)
+        )
 
     def close(self) -> None:
         self.session.close()
