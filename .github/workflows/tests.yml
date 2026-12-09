@@ -8,12 +8,10 @@ on:
   push:
     branches:
       - main
-      - v4-balanced-development
 
   pull_request:
     branches:
       - main
-      - v4-balanced-development
 
   workflow_dispatch:
     inputs:
@@ -41,15 +39,23 @@ permissions:
 jobs:
   test:
     name: Python Tests
-    if: github.event_name != 'schedule'
+    if: >-
+      github.event_name != 'schedule' &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.run_live_api ||
+        inputs.send_telegram
+      )
+
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Python
-        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
           python-version: "3.11"
           cache: pip
@@ -83,23 +89,27 @@ jobs:
 
   auto-scan:
     name: Binance Spot Automatic Scanner
+
     if: >-
       github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_scanner)
+      (
+        github.event_name == 'workflow_dispatch' &&
+        inputs.run_scanner
+      )
 
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     concurrency:
-      group: binance-spot-auto-scanner-${{ github.ref }}
+      group: binance-spot-auto-scanner
       cancel-in-progress: false
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Python
-        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
           python-version: "3.11"
           cache: pip
@@ -111,12 +121,12 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore persistent scanner database
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: storage/signals.db
-          key: scanner-db-${{ github.ref_name }}-${{ github.run_id }}
+          key: scanner-db-main-${{ github.run_id }}
           restore-keys: |
-            scanner-db-${{ github.ref_name }}-
+            scanner-db-main-
 
       - name: Run Binance Spot Auto Scanner Once
         env:
