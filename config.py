@@ -18,6 +18,7 @@ DEFAULT_BINANCE_BASE_URL: Final[str] = (
     "https://data-api.binance.vision"
 )
 DEFAULT_TIMEFRAMES: Final[tuple[str, ...]] = ("5m", "15m", "1h")
+MINIMUM_T1_RISK_REWARD_RATIO: Final[float] = 1.5
 
 VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset({
     "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"
@@ -81,7 +82,7 @@ class Settings:
 
     # Risk management
     stop_loss_atr_multiplier: float = 1.5
-    take_profit_atr_multiplier: float = 2.0
+    take_profit_atr_multiplier: float = 2.25
     t2_atr_multiplier: float = 3.0
     t3_atr_multiplier: float = 4.0
     cooldown_hours: int = 24
@@ -137,7 +138,7 @@ class Settings:
             ),
 
             take_profit_atr_multiplier=_env_float(
-                "TAKE_PROFIT_ATR_MULTIPLIER", 2.0
+                "TAKE_PROFIT_ATR_MULTIPLIER", 2.25
             ),
 
             t2_atr_multiplier=_env_float(
@@ -282,6 +283,19 @@ class Settings:
         ):
             raise ConfigError(
                 "Target multipliers must satisfy T1 < T2 < T3."
+            )
+
+        minimum_t1_multiplier = (
+            self.stop_loss_atr_multiplier
+            * MINIMUM_T1_RISK_REWARD_RATIO
+        )
+
+        if (
+            self.take_profit_atr_multiplier
+            < minimum_t1_multiplier
+        ):
+            raise ConfigError(
+                "T1 risk/reward ratio must be at least 1:1.5."
             )
 
         if self.cooldown_hours <= 0:
