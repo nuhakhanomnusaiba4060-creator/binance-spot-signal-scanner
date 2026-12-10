@@ -1,4 +1,3 @@
-
 """Binance public Spot API client with Top USDT volume selection."""
 
 from __future__ import annotations
@@ -22,13 +21,16 @@ class BinanceClient:
     TOP_SYMBOL_LIMIT = 300
     SYMBOL_CACHE_SECONDS = 3600
 
-    # Known non-crypto assets. Extend this list when Binance adds products.
+    # Explicitly identified tokenized securities / non-crypto base assets.
+    # Do not use a blanket "ends with B" rule: legitimate crypto assets
+    # such as BNB would otherwise be excluded.
     EXCLUDED_BASE_ASSETS = {
-        # Known tokenized stock products
+        # Tokenized stock / security products
         "GSB",
         "ASMLB",
+        "SHAZB",
 
-        # Stablecoins
+        # Stablecoins and fiat-pegged assets
         "USDT",
         "USDC",
         "BUSD",
@@ -53,6 +55,14 @@ class BinanceClient:
         "USD1",
     }
 
+    # Symbol-level exclusions are useful when a product's base-asset naming
+    # is ambiguous. Extend through EXCLUDED_SYMBOLS without code changes.
+    EXCLUDED_SYMBOLS = {
+        "GSBUSDT",
+        "ASMLBUSDT",
+        "SHAZBUSDT",
+    }
+
     LEVERAGED_SUFFIXES = (
         "UP",
         "DOWN",
@@ -62,7 +72,7 @@ class BinanceClient:
 
     def __init__(
         self,
-        base_url: str = "https://api.binance.com",
+        base_url: str = "https://data-api.binance.vision",
         timeout: float = 10.0,
         max_retries: int = 3,
     ) -> None:
@@ -90,16 +100,20 @@ class BinanceClient:
         self._symbol_cache_time = 0.0
 
         self._excluded_assets = set(self.EXCLUDED_BASE_ASSETS)
+        self._excluded_symbols = set(self.EXCLUDED_SYMBOLS)
 
         # Optional additional exclusions, comma-separated.
-        extra_exclusions = os.getenv(
-            "EXCLUDED_BASE_ASSETS", ""
-        )
-
-        for asset in extra_exclusions.split(","):
+        extra_assets = os.getenv("EXCLUDED_BASE_ASSETS", "")
+        for asset in extra_assets.split(","):
             asset = asset.strip().upper()
             if asset:
                 self._excluded_assets.add(asset)
+
+        extra_symbols = os.getenv("EXCLUDED_SYMBOLS", "")
+        for symbol in extra_symbols.split(","):
+            symbol = symbol.strip().upper()
+            if symbol:
+                self._excluded_symbols.add(symbol)
 
     def _request(
         self,
@@ -158,25 +172,37 @@ class BinanceClient:
         return result
 
     def _is_excluded_asset(self, base_asset: str) -> bool:
-        """Reject known non-crypto and leveraged token assets."""
+        """Reject known non-crypto and leveraged token base assets."""
 
-        asset = base_asset.upper()
+        asset = base_asset.strip().upper()
 
-        if asset in self._excluded_assets:
+        if not asset or asset in self._excluded_assets:
             return True
 
         return asset.endswith(self.LEVERAGED_SUFFIXES)
+
+    def _is_excluded_symbol(self, symbol: str) -> bool:
+        """Reject explicitly excluded symbols and leveraged-token pairs."""
+
+        normalized = symbol.strip().upper()
+        if not normalized or normalized in self._excluded_symbols:
+            return True
+
+        if normalized.endswith("USDT"):
+            base_asset = normalized[:-4]
+            return self._is_excluded_asset(base_asset)
+
+        return False
 
     def get_usdt_symbols(
         self,
         limit: int = TOP_SYMBOL_LIMIT,
         refresh: bool = False,
     ) -> list[str]:
-        """
-        Return the highest-volume eligible Binance Spot USDT pairs.
+        """Return highest-volume eligible Binance Spot USDT pairs.
 
-        Ranking uses 24-hour quoteVolume in USDT.
-        The result is cached for one hour.
+        Ranking uses 24-hour quoteVolume in USDT. The result is cached for
+        one hour and capped at TOP_SYMBOL_LIMIT symbols.
         """
 
         if not 1 <= limit <= 1000:
@@ -219,7 +245,7 @@ class BinanceClient:
                 and math.isfinite(quote_volume)
                 and quote_volume > 0
             ):
-                ticker_volume[symbol] = quote_volume
+                ticker_volume[symbol.upper()] = quote_volume
 
         eligible: list[tuple[str, float]] = []
 
@@ -237,26 +263,25 @@ class BinanceClient:
             symbol = item.get("symbol")
             base_asset = item.get("baseAsset")
 
-            if not isinstance(symbol, str):
+            if not isinstance(symbol, str) or not isinstance(base_asset, str):
                 continue
 
-            if not isinstance(base_asset, str):
+            normalized_symbol = symbol.strip().upper()
+            normalized_base = base_asset.strip().upper()
+
+            if (
+                self._is_excluded_asset(normalized_base)
+                or self._is_excluded_symbol(normalized_symbol)
+            ):
                 continue
 
-            if self._is_excluded_asset(base_asset):
-                continue
-
-            quote_volume = ticker_volume.get(symbol)
-
+            quote_volume = ticker_volume.get(normalized_symbol)
             if quote_volume is None:
                 continue
 
-            eligible.append((symbol, quote_volume))
+            eligible.append((normalized_symbol, quote_volume))
 
-        # Highest 24-hour USDT quote volume first.
-        eligible.sort(
-            key=lambda item: (-item[1], item[0])
-        )
+        eligible.sort(key=lambda item: (-item[1], item[0]))
 
         selected = [
             symbol
@@ -274,13 +299,19 @@ class BinanceClient:
         interval: str,
         limit: int = 100,
     ) -> list:
+        """Get klines for an eligible Binance Spot USDT pair."""
+
         allowed_intervals = {"5m", "15m", "1h"}
+        symbol = str(symbol).strip().upper()
 
         if interval not in allowed_intervals:
             raise ValueError("Unsupported timeframe.")
 
         if not symbol.endswith("USDT"):
             raise ValueError("Only USDT pairs are supported.")
+
+        if self._is_excluded_symbol(symbol):
+            raise ValueError("Excluded or non-crypto symbols are not supported.")
 
         if not 1 <= limit <= 1000:
             raise ValueError("Kline limit must be between 1 and 1000.")
@@ -300,10 +331,14 @@ class BinanceClient:
         return result
 
     def get_ticker_price(self, symbol: str) -> float:
-        """Get the latest public Spot price for one symbol."""
+        """Get latest public Spot price for one eligible symbol."""
+
         symbol = str(symbol).strip().upper()
         if not symbol.endswith("USDT"):
             raise ValueError("Only USDT trading pairs are supported.")
+
+        if self._is_excluded_symbol(symbol):
+            raise ValueError("Excluded or non-crypto symbols are not supported.")
 
         result = self._request(
             "/api/v3/ticker/price",
@@ -322,21 +357,27 @@ class BinanceClient:
         return price
 
     def get_ticker_prices(self) -> dict[str, float]:
-        """Get current prices for all available symbols."""
+        """Get current public Spot prices for eligible USDT symbols."""
 
         result = self._request("/api/v3/ticker/price")
 
         if not isinstance(result, list):
             raise BinanceAPIError("Invalid ticker response.")
 
-        prices = {}
+        prices: dict[str, float] = {}
 
         for item in result:
             try:
+                symbol = str(item["symbol"]).strip().upper()
                 price = float(item["price"])
 
-                if math.isfinite(price) and price > 0:
-                    prices[item["symbol"]] = price
+                if (
+                    symbol.endswith("USDT")
+                    and not self._is_excluded_symbol(symbol)
+                    and math.isfinite(price)
+                    and price > 0
+                ):
+                    prices[symbol] = price
 
             except (KeyError, TypeError, ValueError):
                 continue
