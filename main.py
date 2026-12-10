@@ -36,7 +36,7 @@ from logger import setup_logger
 from market_data import MarketDataProvider
 from risk_manager import RiskManager
 from signal_database import SignalDatabase
-from signal_engine import SignalEngine
+from signal_engine import SignalEngine, WatchlistCandidate
 from telegram_bot import TelegramBot
 
 
@@ -134,6 +134,8 @@ class BinanceSpotScanner:
         self._closed = False
         self._collecting_candidates = False
         self._candidate_results: list[dict[str, Any]] = []
+        self._watchlist_results: list[WatchlistCandidate] = []
+        self._enriched_cache: dict[tuple[str, str], Any] = {}
 
     def _telegram_is_enabled(self) -> bool:
         """Respect application settings and bot availability."""
@@ -332,25 +334,24 @@ class BinanceSpotScanner:
             )
             return "alert_failed"
 
-    def _analyze_market(
-        self,
-        symbol: str,
-        timeframe: str,
-    ) -> str:
-        """Analyze one symbol/timeframe and return a status string."""
+    @staticmethod
+    def _higher_timeframe_for(timeframe: str) -> str | None:
+        return {"5m": "15m", "15m": "1h", "1h": None}.get(timeframe)
 
-        if self.database.is_in_cooldown(symbol, timeframe):
-            return "cooldown"
-
+    def _get_enriched_market_data(self, symbol: str, timeframe: str) -> Any:
+        if not hasattr(self, "_enriched_cache"):
+            self._enriched_cache = {}
+        key = (symbol, timeframe)
+        if key in self._enriched_cache:
+            return self._enriched_cache[key]
         candles = self.market_data.get_ohlcv(
             symbol=symbol,
             timeframe=timeframe,
             limit=self.settings.kline_limit,
         )
-
         if candles is None or candles.empty:
-            return "no_data"
-
+            self._enriched_cache[key] = None
+            return None
         enriched = calculate_indicators(
             data=candles,
             ema_fast=self.settings.ema_fast_period,
@@ -358,36 +359,94 @@ class BinanceSpotScanner:
             rsi_period=self.settings.rsi_period,
             atr_period=self.settings.atr_period,
         )
+        self._enriched_cache[key] = enriched
+        return enriched
 
+    def _analyze_market(self, symbol: str, timeframe: str) -> str:
+        """Analyze one market; collect approved candidates before delivery."""
+        if self.database.is_in_cooldown(symbol, timeframe):
+            return "cooldown"
+
+        enriched = self._get_enriched_market_data(symbol, timeframe)
+        if enriched is None or enriched.empty:
+            return "no_data"
+
+        higher_timeframe = self._higher_timeframe_for(timeframe)
+        higher_data = (
+            self._get_enriched_market_data(symbol, higher_timeframe)
+            if higher_timeframe else None
+        )
+        # For 5m/15m entries, missing higher-timeframe data fails closed.
+        if higher_timeframe and (higher_data is None or higher_data.empty):
+            if getattr(self, "_collecting_candidates", False):
+                try:
+                    watch = self.signal_engine.get_watchlist_candidate(
+                        symbol, timeframe, enriched
+                    )
+                    if watch is not None:
+                        self._watchlist_results.append(watch)
+                except Exception:
+                    self.logger.exception("Watchlist evaluation failed for %s %s", symbol, timeframe)
+            return "no_htf_data"
+
+        # First evaluate the closed-candle setup without requesting a live ticker.
+        # The scanner checks up to 900 symbol/timeframe pairs; fetching a ticker
+        # for every pair would create unnecessary API traffic and rate-limit risk.
         detected = self.signal_engine.detect_signal(
             data=enriched,
             symbol=symbol,
             timeframe=timeframe,
+            higher_timeframe_data=higher_data,
         )
 
         if detected is None:
+            if getattr(self, "_collecting_candidates", False):
+                watch = self.signal_engine.get_watchlist_candidate(
+                    symbol, timeframe, enriched
+                )
+                if watch is not None:
+                    self._watchlist_results.append(watch)
             return "no_signal"
 
         if detected.side != "BUY":
             return "not_buy"
+        if float(getattr(detected, "score", 0.0)) < MINIMUM_RANKING_SCORE:
+            return "below_score"
 
-        detected_score = getattr(
-            detected,
-            "score",
-            None,
+        # Only shortlisted BUY setups need a live ticker validation.
+        try:
+            live_price = self.client.get_ticker_price(symbol)
+            if not math.isfinite(float(live_price)) or float(live_price) <= 0:
+                raise ValueError("Invalid live ticker price")
+        except Exception:
+            self.logger.warning(
+                "Live ticker unavailable for %s; rejecting entry", symbol
+            )
+            if getattr(self, "_collecting_candidates", False):
+                watch = self.signal_engine.get_watchlist_candidate(
+                    symbol, timeframe, enriched
+                )
+                if watch is not None:
+                    self._watchlist_results.append(watch)
+            return "stale_entry"
+
+        # Re-run the entry validator with the live price. It rejects a move
+        # greater than 0.35 ATR from the closed-candle reference price.
+        detected = self.signal_engine.detect_signal(
+            data=enriched,
+            symbol=symbol,
+            timeframe=timeframe,
+            higher_timeframe_data=higher_data,
+            current_price=live_price,
         )
-
-        if detected_score is not None:
-            if float(detected_score) < MINIMUM_RANKING_SCORE:
-                return "below_score"
+        if detected is None:
+            return "stale_entry"
 
         risk = self.risk_manager.calculate(
             entry_price=detected.entry_price,
             atr=detected.atr,
             side="BUY",
         )
-
-        # Reject weak T1 risk/reward before candidate ranking.
         if not self._has_minimum_t1_risk_reward(risk):
             return "below_risk_reward"
 
@@ -396,186 +455,132 @@ class BinanceSpotScanner:
             risk=risk,
             candle_time=enriched.index[-1],
         )
-
-        candidate = {
-            "signal": detected,
-            "risk": risk,
-            "record": record,
-        }
-
+        candidate = {"signal": detected, "risk": risk, "record": record}
         if getattr(self, "_collecting_candidates", False):
             self._candidate_results.append(candidate)
             return "candidate"
-
         return self._deliver_candidate(candidate)
 
     @staticmethod
     def _candidate_sort_key(
         candidate: dict[str, Any],
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float]:
         signal = candidate["signal"]
 
         return (
             float(getattr(signal, "score", 0.0)),
+            float(getattr(signal, "entry_quality_score", 0.0)),
             float(getattr(signal, "relative_volume", 0.0)),
         )
 
     def scan_once(self) -> dict[str, int]:
-        """Run one scan and always attempt to send its summary report."""
-
+        """Run a complete scan and send BUY, Watchlist and summary reports."""
         started = time.monotonic()
-
         stats = {
-            "symbols": 0,
-            "pairs_checked": 0,
-            "candidates": 0,
-            "signals": 0,
-            "cooldown": 0,
-            "below_score": 0,
-            "below_risk_reward": 0,
-            "no_data": 0,
-            "errors": 0,
+            "symbols": 0, "pairs_checked": 0, "candidates": 0,
+            "watchlist": 0, "signals": 0, "cooldown": 0,
+            "below_score": 0, "below_risk_reward": 0,
+            "stale_entry": 0, "no_htf_data": 0,
+            "no_data": 0, "errors": 0,
         }
-
         status = "COMPLETED"
         error_message: str | None = None
-
         self._candidate_results = []
+        self._watchlist_results = []
+        self._enriched_cache = {}
         self._collecting_candidates = True
 
         try:
             symbols = self.client.get_usdt_symbols()
-
             if not symbols:
                 status = "WARNING"
-                error_message = (
-                    "Binance থেকে যোগ্য USDT Spot কয়েনের তালিকা পাওয়া যায়নি।"
-                )
-
-                self.logger.warning(
-                    "Binance returned no eligible USDT spot symbols."
-                )
-
+                error_message = "Binance থেকে যোগ্য USDT Spot কয়েনের তালিকা পাওয়া যায়নি।"
             else:
                 stats["symbols"] = len(symbols)
-
+                # Higher timeframes are fetched first so lower timeframe entries
+                # can use the same symbol's already-cached confirmation data.
+                timeframe_order = [tf for tf in ("1h", "15m", "5m") if tf in self.settings.timeframes]
                 for symbol in symbols:
                     if self._stop_requested:
                         break
-
-                    for timeframe in self.settings.timeframes:
+                    for timeframe in timeframe_order:
                         if self._stop_requested:
                             break
-
                         stats["pairs_checked"] += 1
-
                         try:
-                            outcome = self._analyze_market(
-                                symbol,
-                                timeframe,
-                            )
-
-                            if outcome == "cooldown":
-                                stats["cooldown"] += 1
-
-                            elif outcome == "below_score":
-                                stats["below_score"] += 1
-
-                            elif outcome == "below_risk_reward":
-                                stats["below_risk_reward"] += 1
-
-                            elif outcome == "no_data":
-                                stats["no_data"] += 1
-
-                            elif outcome == "signal":
-                                stats["signals"] += 1
-
+                            outcome = self._analyze_market(symbol, timeframe)
+                            if outcome in stats:
+                                stats[outcome] += 1
                         except Exception:
                             stats["errors"] += 1
-
-                            self.logger.exception(
-                                "Analysis failed for %s %s",
-                                symbol,
-                                timeframe,
-                            )
+                            self.logger.exception("Analysis failed for %s %s", symbol, timeframe)
 
                 candidates = list(self._candidate_results)
-
-                candidates.sort(
-                    key=self._candidate_sort_key,
-                    reverse=True,
-                )
-
+                candidates.sort(key=self._candidate_sort_key, reverse=True)
                 stats["candidates"] = len(candidates)
+                self._collecting_candidates = False
 
                 if self._telegram_is_enabled():
-                    selected = candidates[:MAX_SIGNALS_PER_SCAN]
-
-                    for candidate in selected:
+                    for candidate in candidates[:MAX_SIGNALS_PER_SCAN]:
                         if self._stop_requested:
                             break
-
                         result = self._deliver_candidate(candidate)
-
                         if result == "signal":
                             stats["signals"] += 1
-
                         elif result == "below_risk_reward":
                             stats["below_risk_reward"] += 1
-
                         elif result == "alert_failed":
                             stats["errors"] += 1
 
+                    # Remove duplicate symbol/timeframe watchlist entries and
+                    # avoid reporting pairs that already generated BUY alerts.
+                    sent_keys = {
+                        (c["signal"].symbol, c["signal"].timeframe)
+                        for c in candidates[:MAX_SIGNALS_PER_SCAN]
+                    }
+                    unique_watchlist = {}
+                    for item in self._watchlist_results:
+                        key = (item.symbol, item.timeframe)
+                        if key not in sent_keys:
+                            unique_watchlist[key] = item
+                    watchlist = sorted(
+                        unique_watchlist.values(),
+                        key=lambda item: (item.score, item.relative_volume),
+                        reverse=True,
+                    )[:10]
+                    stats["watchlist"] = len(watchlist)
+                    if watchlist:
+                        try:
+                            self.telegram.send_watchlist_report(watchlist)
+                        except Exception:
+                            stats["errors"] += 1
+                            self.logger.exception("Watchlist report delivery failed")
+                else:
+                    stats["watchlist"] = len(self._watchlist_results)
+
                 if self._stop_requested:
                     status = "WARNING"
-                    error_message = (
-                        "সব ট্রেডিং জোড়া যাচাই করার আগেই স্ক্যান বন্ধ হয়েছে।"
-                    )
-
-                elif stats["errors"] > 0:
+                    error_message = "সব ট্রেডিং জোড়া যাচাই করার আগেই স্ক্যান বন্ধ হয়েছে।"
+                elif stats["errors"]:
                     status = "WARNING"
-                    error_message = (
-                        "এক বা একাধিক কয়েন বিশ্লেষণ অথবা সিগন্যাল পাঠাতে সমস্যা হয়েছে।"
-                    )
-
+                    error_message = "এক বা একাধিক কয়েন বিশ্লেষণ অথবা রিপোর্ট পাঠাতে সমস্যা হয়েছে।"
         except Exception as exc:
             status = "ERROR"
             stats["errors"] += 1
             error_message = str(exc)[:500]
-
-            self.logger.exception(
-                "Unexpected scan-cycle failure."
-            )
-
+            self.logger.exception("Unexpected scan-cycle failure")
         finally:
             self._collecting_candidates = False
-
             duration = time.monotonic() - started
-
             self.logger.info(
-                "Scan complete: symbols=%d checked=%d candidates=%d "
-                "sent=%d cooldown=%d below_score=%d below_rr=%d "
-                "no_data=%d errors=%d status=%s duration=%.1fs",
-                stats["symbols"],
-                stats["pairs_checked"],
-                stats["candidates"],
-                stats["signals"],
-                stats["cooldown"],
-                stats["below_score"],
-                stats["below_risk_reward"],
-                stats["no_data"],
-                stats["errors"],
-                status,
-                duration,
+                "Scan complete: symbols=%d checked=%d candidates=%d watchlist=%d sent=%d errors=%d status=%s duration=%.1fs",
+                stats["symbols"], stats["pairs_checked"], stats["candidates"],
+                stats["watchlist"], stats["signals"], stats["errors"], status, duration,
             )
-
             self._send_scan_report(
-                stats=stats,
-                duration_seconds=duration,
-                status=status,
-                error_message=error_message,
+                stats=stats, duration_seconds=duration,
+                status=status, error_message=error_message,
             )
-
         return stats
 
     def request_stop(self, *_: Any) -> None:
