@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Any
+from typing import Literal
 import math
 
 import pandas as pd
@@ -41,6 +41,7 @@ class WatchlistCandidate:
     score: float
     reason: str
     timestamp: str
+    entry_quality_score: float = 0.0
 
 
 class SignalEngine:
@@ -53,7 +54,6 @@ class SignalEngine:
     MAX_RSI_FOR_ENTRY = 69.9
     MAX_RVOL_FOR_ENTRY = 5.0
     MAX_EMA_EXTENSION_ATR = 0.80
-    MAX_CANDLE_BODY_WICK_RATIO = 0.55
 
     def __init__(self, rsi_threshold: float = 50.0) -> None:
         if not math.isfinite(rsi_threshold) or not 0 <= rsi_threshold <= 100:
@@ -66,28 +66,26 @@ class SignalEngine:
 
     @classmethod
     def _rsi_score(cls, rsi: float) -> float:
-        # Reward the usable momentum band; reduce score as RSI becomes extended.
         if rsi < 50:
             return cls._clamp((rsi - 45.0) * 0.8)
         if rsi <= 60:
-            return 8.0 + (rsi - 50.0) * 0.2
+            return 8.0 + (rsi - 50.0) * 0.15
         if rsi <= 65:
-            return 10.0
+            return 9.5
         if rsi < 70:
-            return max(5.0, 10.0 - (rsi - 65.0))
+            return max(5.0, 9.5 - (rsi - 65.0))
         return 0.0
 
     @classmethod
     def _volume_score(cls, relative_volume: float) -> float:
-        # 1.2x–3.0x is the preferred zone; very large spikes are not rewarded.
         if relative_volume <= 0:
             return 0.0
         if relative_volume < 1.2:
             return cls._clamp((relative_volume / 1.2) * 7.0)
         if relative_volume <= 3.0:
-            return 10.0
+            return 9.0
         if relative_volume < 5.0:
-            return max(5.0, 10.0 - (relative_volume - 3.0) * 2.5)
+            return max(5.0, 9.0 - (relative_volume - 3.0) * 2.0)
         return 0.0
 
     @classmethod
@@ -107,17 +105,22 @@ class SignalEngine:
 
         rsi_component = cls._rsi_score(rsi)
         ema_atr_ratio = (ema_fast - ema_slow) / atr
-        # A modest positive EMA spread receives a base score so the
-        # scanner does not become crossover-only or excessively quiet.
-        momentum_component = cls._clamp(5.0 + (ema_atr_ratio / 0.30) * 5.0)
+        # Slower scaling prevents the momentum component from reaching 10 too easily.
+        momentum_component = cls._clamp(4.0 + (ema_atr_ratio / 0.50) * 4.5)
         volume_component = cls._volume_score(relative_volume)
 
-        score = (
+        raw_score = (
             rsi_component * 0.30
             + momentum_component * 0.40
             + volume_component * 0.30
         )
-        return round(cls._clamp(score), 4)
+        # Compress only the upper range, anchored at 7.0 so the existing
+        # minimum signal threshold and approximate signal frequency are preserved.
+        if raw_score > 7.0:
+            calibrated_score = 7.0 + (raw_score - 7.0) * 0.70
+        else:
+            calibrated_score = raw_score
+        return round(cls._clamp(calibrated_score), 4)
 
     @staticmethod
     def _read_relative_volume(data: pd.DataFrame) -> float:
@@ -164,7 +167,6 @@ class SignalEngine:
 
     @classmethod
     def _candle_quality(cls, row: pd.Series) -> tuple[bool, float]:
-        # OHLC validation is applied when the data provider supplies these fields.
         if not {"open", "high", "low", "close"}.issubset(row.index):
             return True, 7.5
         try:
@@ -179,9 +181,7 @@ class SignalEngine:
             close_position = (close - low) / span
             upper_wick = (high - max(open_price, close)) / span
             valid = body > 0 and close_position >= 0.58 and upper_wick <= 0.45
-            score = cls._clamp(
-                (close_position * 6.0) + ((1.0 - upper_wick) * 4.0)
-            )
+            score = cls._clamp((close_position * 6.0) + ((1.0 - upper_wick) * 4.0))
             return valid, score
         except (TypeError, ValueError, ZeroDivisionError):
             return False, 0.0
@@ -198,15 +198,12 @@ class SignalEngine:
         current_open = float(current["open"]) if "open" in data.columns else close
         extension = (close - fast) / atr
 
-        crossover = previous_fast <= previous_slow and fast > slow
-        if crossover:
+        if previous_fast <= previous_slow and fast > slow:
             return "EMA_CROSSOVER"
 
-        bullish_alignment = fast > slow and close > slow
-        if not bullish_alignment:
+        if not (fast > slow and close > slow):
             return None
 
-        # Retest: price probes the fast EMA and closes back above it.
         pullback = (
             low <= fast + 0.15 * atr
             and close > fast
@@ -216,7 +213,6 @@ class SignalEngine:
         if pullback:
             return "PULLBACK_RETEST"
 
-        # Continuation: aligned trend resumes with a higher close, without chasing.
         continuation = (
             previous_close > previous_fast
             and close > previous_close
@@ -237,7 +233,6 @@ class SignalEngine:
     ) -> TradingSignal | None:
         symbol = str(symbol).upper().strip()
         timeframe = str(timeframe).strip()
-
         if not symbol.endswith("USDT") or timeframe not in self.VALID_TIMEFRAMES:
             return None
         if not isinstance(data, pd.DataFrame) or len(data) < 2:
@@ -246,19 +241,15 @@ class SignalEngine:
             return None
 
         try:
-            previous = data.iloc[-2]
             current = data.iloc[-1]
             fast = float(current["ema_9"])
             slow = float(current["ema_21"])
             close = float(current["close"])
             rsi = float(current["rsi_14"])
             atr = float(current["atr_14"])
-            values = (fast, slow, close, rsi, atr)
-            if not all(math.isfinite(v) for v in values):
+            if not all(math.isfinite(v) for v in (fast, slow, close, rsi, atr)):
                 return None
-            if close <= 0 or atr <= 0 or not 0 <= rsi <= 100:
-                return None
-            if close <= slow:
+            if close <= 0 or atr <= 0 or not 0 <= rsi <= 100 or close <= slow:
                 return None
 
             relative_volume = self._read_relative_volume(data)
@@ -266,7 +257,6 @@ class SignalEngine:
             if setup is None:
                 return None
 
-            # Reject late/chased entries, overheated RSI and extreme volume spikes.
             extension = (close - fast) / atr
             if extension < -0.10 or extension > self.MAX_EMA_EXTENSION_ATR:
                 return None
@@ -274,7 +264,6 @@ class SignalEngine:
                 return None
             if relative_volume < 0.80 or relative_volume >= self.MAX_RVOL_FOR_ENTRY:
                 return None
-
             if not self._higher_timeframe_is_bullish(higher_timeframe_data):
                 return None
 
@@ -282,13 +271,7 @@ class SignalEngine:
             if not candle_ok:
                 return None
 
-            ranking_score = self.calculate_ranking_score(
-                rsi=rsi,
-                ema_fast=fast,
-                ema_slow=slow,
-                atr=atr,
-                relative_volume=relative_volume,
-            )
+            ranking_score = self.calculate_ranking_score(rsi, fast, slow, atr, relative_volume)
             if ranking_score < self.MINIMUM_RANKING_SCORE:
                 return None
 
@@ -306,7 +289,6 @@ class SignalEngine:
                 live_price = float(current_price)
                 if not math.isfinite(live_price) or live_price <= 0:
                     return None
-                # Do not chase a price that has moved materially since candle close.
                 if abs(live_price - close) / atr > 0.35:
                     return None
                 reference_price = live_price
@@ -358,7 +340,7 @@ class SignalEngine:
             if extension < -0.25 or extension > 1.5 or rsi < 45 or rsi >= 75 or rvol < 0.6:
                 return None
 
-            reasons = []
+            reasons: list[str] = []
             if rsi >= 70:
                 reasons.append("RSI বেশি; ঠান্ডা হওয়ার অপেক্ষা")
             elif rsi < 50:
@@ -367,21 +349,27 @@ class SignalEngine:
                 reasons.append("Volume confirmation অপেক্ষমাণ")
             if extension > 0.8:
                 reasons.append("EMA থেকে দাম দূরে; Pullback অপেক্ষমাণ")
-            if "open" in data.columns and float(row["close"]) <= float(row["open"]):
+            candle_ok, candle_score = self._candle_quality(row)
+            if not candle_ok:
                 reasons.append("Bullish candle confirmation অপেক্ষমাণ")
             if not reasons:
                 reasons.append("Entry confirmation এখনো সম্পূর্ণ নয়")
 
-            score = self.calculate_ranking_score(rsi, fast, slow, atr, rvol)
+            ranking_score = self.calculate_ranking_score(rsi, fast, slow, atr, rvol)
+            extension_score = self._clamp(10.0 - max(0.0, extension) * 8.0)
+            # Preliminary watchlist quality: candle + extension only.
+            # HTF confirmation is not included because this method receives no HTF frame.
+            entry_quality = round(candle_score * 0.50 + extension_score * 0.50, 4)
             return WatchlistCandidate(
                 symbol=str(symbol).upper(),
                 timeframe=timeframe,
                 price=close,
                 rsi=rsi,
                 relative_volume=rvol,
-                score=score,
+                score=ranking_score,
                 reason="; ".join(reasons),
                 timestamp=self._timestamp(data),
+                entry_quality_score=entry_quality,
             )
         except (TypeError, ValueError, KeyError, IndexError):
             return None
