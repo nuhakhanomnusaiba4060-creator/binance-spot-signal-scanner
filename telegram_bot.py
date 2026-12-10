@@ -121,11 +121,14 @@ class TelegramBot:
             f"<b>মোট কয়েন:</b> {count('symbols')}\n"
             f"<b>যাচাই করা ট্রেডিং জোড়া:</b> {count('pairs_checked')}\n"
             f"<b>যোগ্য BUY প্রার্থী:</b> {count('candidates')}\n"
+            f"<b>Watchlist কয়েন:</b> {count('watchlist')}\n"
             f"<b>পাঠানো BUY সংকেত:</b> {count('signals')}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>কুলডাউনে থাকা:</b> {count('cooldown')}\n"
             f"<b>ন্যূনতম স্কোরের নিচে:</b> {count('below_score')}\n"
             f"<b>T1 R:R 1:1.5-এর নিচে:</b> {count('below_risk_reward')}\n"
+            f"<b>Entry Price অগ্রহণযোগ্য:</b> {count('stale_entry')}\n"
+            f"<b>Higher Timeframe তথ্য পাওয়া যায়নি:</b> {count('no_htf_data')}\n"
             f"<b>বাজারের তথ্য পাওয়া যায়নি:</b> {count('no_data')}\n"
             f"<b>ত্রুটির সংখ্যা:</b> {count('errors')}\n"
             "━━━━━━━━━━━━━━━━━━\n"
@@ -178,6 +181,44 @@ class TelegramBot:
         )
 
         return self.send_message(report)
+
+    @staticmethod
+    def format_watchlist_report(candidates: list[Any]) -> str:
+        """Format near-ready candidates separately from executable BUY alerts."""
+        if not candidates:
+            return ""
+
+        lines = [
+            "<b>👀 BUY WATCHLIST — এখনো BUY নয়</b>",
+            "━━━━━━━━━━━━━━━━━━",
+        ]
+        for item in candidates[:10]:
+            symbol = escape(str(getattr(item, "symbol", "UNKNOWN")))
+            timeframe = escape(str(getattr(item, "timeframe", "")))
+            price = float(getattr(item, "price", 0.0))
+            rsi = float(getattr(item, "rsi", 0.0))
+            rvol = float(getattr(item, "relative_volume", 0.0))
+            score = float(getattr(item, "score", 0.0))
+            reason = escape(str(getattr(item, "reason", "Entry confirmation অপেক্ষমাণ"))[:180])
+            if not all(math.isfinite(value) for value in (price, rsi, rvol, score)):
+                continue
+            lines.extend([
+                f"<b>{symbol}</b> | {timeframe}",
+                f"Price: {price:.8g} | RSI: {rsi:.2f} | RVOL: {rvol:.2f}x",
+                f"Ranking: {score:.2f}/10",
+                f"কারণ: {reason}",
+                "━━━━━━━━━━━━━━━━━━",
+            ])
+
+        lines.append("<i>Watchlist কোনো BUY নির্দেশ নয়। Entry Confirmation না আসা পর্যন্ত কিনবেন না।</i>")
+        return "\n".join(lines)
+
+    def send_watchlist_report(self, candidates: list[Any]) -> bool:
+        """Send near-ready watchlist separately from BUY alerts."""
+        message = self.format_watchlist_report(candidates)
+        if not message:
+            return False
+        return self.send_message(message)
 
     @staticmethod
     def format_signal(signal: Any, risk: Any) -> str:
@@ -292,8 +333,9 @@ class TelegramBot:
             f"<b>RSI 14:</b> {number(rsi, 4)}\n"
             f"<b>আপেক্ষিক লেনদেনের পরিমাণ:</b> {rvol_text}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "<b>কৌশল:</b> EMA 9/21 + RSI BUY Crossover\n"
-            "<b>মূল্যায়ন:</b> RSI 30% | EMA Momentum 40% | RVOL 30%\n"
+            f"<b>কৌশল:</b> {escape(str(getattr(signal, 'setup_type', 'EMA_CROSSOVER')))}\n"
+            f"<b>Entry Quality:</b> {number(getattr(signal, 'entry_quality_score', 0.0), 3)}/10\n"
+            "<b>মূল্যায়ন:</b> RSI 30% | EMA Momentum 40% | RVOL 30%\\n"
             "<b>সর্বনিম্ন স্কোর:</b> 7.0/10\n"
             "<b>সর্বনিম্ন T1 ঝুঁকি-লাভ অনুপাত:</b> 1:1.5\n"
             "━━━━━━━━━━━━━━━━━━\n"
