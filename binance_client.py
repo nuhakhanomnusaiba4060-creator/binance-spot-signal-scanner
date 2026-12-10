@@ -29,6 +29,13 @@ class BinanceClient:
         "GSB",
         "ASMLB",
         "SHAZB",
+        "SQQQB",  # Tokenized SQQQ ETF spot product
+
+        # TradFi / ETF underlyings used by Binance perpetual contracts
+        # These are not genuine crypto assets and must never enter Spot scans.
+        "SQQQ",
+        "TQQQ",
+        "MVLL",
 
         # Stablecoins and fiat-pegged assets
         "USDT",
@@ -61,6 +68,10 @@ class BinanceClient:
         "GSBUSDT",
         "ASMLBUSDT",
         "SHAZBUSDT",
+        "SQQQUSDT",
+        "SQQQBUSDT",
+        "TQQQUSDT",
+        "MVLLUSDT",
     }
 
     LEVERAGED_SUFFIXES = (
