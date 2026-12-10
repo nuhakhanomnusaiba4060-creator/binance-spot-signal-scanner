@@ -299,6 +299,28 @@ class BinanceClient:
 
         return result
 
+    def get_ticker_price(self, symbol: str) -> float:
+        """Get the latest public Spot price for one symbol."""
+        symbol = str(symbol).strip().upper()
+        if not symbol.endswith("USDT"):
+            raise ValueError("Only USDT trading pairs are supported.")
+
+        result = self._request(
+            "/api/v3/ticker/price",
+            {"symbol": symbol},
+        )
+        if not isinstance(result, dict) or result.get("symbol") != symbol:
+            raise BinanceAPIError("Invalid ticker price response.")
+
+        try:
+            price = float(result["price"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BinanceAPIError("Invalid ticker price value.") from exc
+
+        if not math.isfinite(price) or price <= 0:
+            raise BinanceAPIError("Ticker price must be positive and finite.")
+        return price
+
     def get_ticker_prices(self) -> dict[str, float]:
         """Get current prices for all available symbols."""
 
