@@ -22,9 +22,6 @@ class BinanceClient:
     TOP_SYMBOL_LIMIT = 300
     SYMBOL_CACHE_SECONDS = 3600
 
-    # Explicitly identified non-crypto and unsuitable base assets.
-    # Avoid generic suffix filtering because legitimate crypto assets
-    # may end with UP, DOWN, BULL or BEAR.
     EXCLUDED_BASE_ASSETS = {
         # Tokenized stock / security products
         "GSB",
@@ -73,7 +70,6 @@ class BinanceClient:
         "ASMLBUSDT",
         "SHAZBUSDT",
         "SQQQUSDT",
-        "SQQQBUSDT",
         "TQQQUSDT",
         "MVLLUSDT",
         "BTCUPUSDT",
@@ -164,6 +160,26 @@ class BinanceClient:
                 time.sleep(min(2 ** attempt, 8))
 
         raise BinanceAPIError("Binance request failed.")
+
+    def get_server_time(self) -> int:
+        """Get Binance server time in milliseconds."""
+
+        result = self._request("/api/v3/time")
+
+        if not isinstance(result, dict):
+            raise BinanceAPIError("Invalid server time response.")
+
+        try:
+            server_time = int(result["serverTime"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BinanceAPIError(
+                "Invalid Binance server time."
+            ) from exc
+
+        if server_time <= 0:
+            raise BinanceAPIError("Invalid Binance server time.")
+
+        return server_time
 
     def get_exchange_info(self) -> dict:
         """Get Binance Spot exchange information."""
@@ -354,7 +370,7 @@ class BinanceClient:
         symbol = str(symbol).strip().upper()
 
         if not symbol.endswith("USDT"):
-            raise ValueError("Only USDT trading pairs are supported.")
+            raise ValueError("Only USDT pairs are supported.")
 
         if self._is_excluded_symbol(symbol):
             raise ValueError(
