@@ -1192,7 +1192,16 @@ class BinanceSpotScanner:
         if detected is None:
             return "stale_entry"
 
-        risk = self.risk_manager.calculate(
+    
+        # Use wider SL/TP for 5m and 15m.
+        # Keep the existing configured multipliers for 1h.
+        risk_manager = (
+            self.short_timeframe_risk_manager
+            if timeframe in {"5m", "15m"}
+            else self.risk_manager
+        )
+
+        risk = risk_manager.calculate(
             entry_price=detected.entry_price,
             atr=detected.atr,
             side="BUY",
