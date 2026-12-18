@@ -464,43 +464,49 @@ class TelegramBot:
         message = self.format_signal(signal, risk)
         return self.send_message(message)
 
-    @staticmethod
+@staticmethod
     def format_tracker_report(
         summary: dict[str, Any],
     ) -> str:
-        """Format seven-day rolling signal tracker summary."""
+        """Format the seven-day rolling tracker summary."""
 
-        def count(*keys: str) -> int:
-            for key in keys:
-                if key in summary:
-                    return TelegramBot._count(summary, key)
-            return 0
+        if not isinstance(summary, dict):
+            raise ValueError(
+                "Tracker summary must be a dictionary."
+            )
+
+        overall = summary.get("overall", {})
+
+        if not isinstance(overall, dict):
+            overall = {}
+
+        def count(
+            data: dict[str, Any],
+            key: str,
+        ) -> int:
+            return TelegramBot._count(data, key)
 
         def percentage(value: Any) -> str:
             number = TelegramBot._safe_number(value)
             return f"{number:.2f}%"
 
-        total = count("total", "total_signals")
-        active = count("active", "active_signals")
-        completed = count("completed", "completed_signals")
+        total = count(overall, "total")
+        active = count(overall, "active")
+        completed = count(overall, "completed")
+        ambiguous = count(overall, "ambiguous")
 
-        t1_hit = count("t1_hit", "t1_hits")
-        t2_hit = count("t2_hit", "t2_hits")
-        t3_hit = count("t3_hit", "t3_hits")
-
-        stop_loss = count("stop_loss", "stop_losses")
+        stop_loss = count(overall, "stop_loss")
         stop_after_target = count(
+            overall,
             "stop_loss_after_target",
-            "stop_losses_after_target",
         )
 
-        ambiguous = count("ambiguous", "ambiguous_signals")
+        t1_hits = count(overall, "t1_hits")
+        t2_hits = count(overall, "t2_hits")
+        t3_hits = count(overall, "t3_hits")
 
-        mfe = percentage(
-            summary.get(
-                "average_mfe_percent",
-                summary.get("avg_mfe_percent", 0.0),
-            )
+        average_mfe = percentage(
+            overall.get("average_mfe_percent", 0.0)
         )
 
         lines = [
@@ -510,108 +516,80 @@ class TelegramBot:
             f"মোট BUY সংকেত: <b>{total}</b>",
             f"চলমান সংকেত: <b>{active}</b>",
             f"সম্পন্ন সংকেত: <b>{completed}</b>",
+            f"Ambiguous সংকেত: <b>{ambiguous}</b>",
             "━━━━━━━━━━━━━━━━━━",
             "<b>Target Performance</b>",
-            f"T1 Hit: <b>{t1_hit}</b>",
-            f"T2 Hit: <b>{t2_hit}</b>",
-            f"T3 Hit: <b>{t3_hit}</b>",
+            f"T1 Hit: <b>{t1_hits}</b>",
+            f"T2 Hit: <b>{t2_hits}</b>",
+            f"T3 Hit: <b>{t3_hits}</b>",
+            f"T1 Hit Rate: <b>{percentage(overall.get('t1_rate', 0))}</b>",
+            f"T2 Hit Rate: <b>{percentage(overall.get('t2_rate', 0))}</b>",
+            f"T3 Hit Rate: <b>{percentage(overall.get('t3_rate', 0))}</b>",
             "━━━━━━━━━━━━━━━━━━",
-            "<b>Stop Loss ও অনিশ্চিত ফলাফল</b>",
-            f"Stop Loss: <b>{stop_loss}</b>",
+            "<b>Stop Loss Performance</b>",
+            f"সরাসরি Stop Loss: <b>{stop_loss}</b>",
             f"Target-এর পর Stop Loss: <b>{stop_after_target}</b>",
-            f"Ambiguous: <b>{ambiguous}</b>",
             "━━━━━━━━━━━━━━━━━━",
-            f"গড় MFE: <b>{mfe}</b>",
+            f"গড় MFE: <b>{average_mfe}</b>",
         ]
 
-        timeframe_data = summary.get("by_timeframe", {})
+        def append_breakdown(
+            title: str,
+            data: Any,
+        ) -> None:
+            if not isinstance(data, dict) or not data:
+                return
 
-        if isinstance(timeframe_data, dict) and timeframe_data:
-            lines.extend(
-                [
-                    "━━━━━━━━━━━━━━━━━━",
-                    "<b>Timeframe অনুযায়ী ফলাফল</b>",
-                ]
-            )
-
-            for timeframe, data in sorted(
-                timeframe_data.items(),
-                key=lambda item: str(item[0]),
-            ):
-                if not isinstance(data, dict):
-                    continue
-
-                safe_timeframe = escape(str(timeframe)[:20])
-
-                lines.append(
-                    f"{safe_timeframe}: "
-                    f"মোট {TelegramBot._count(data, 'total')} | "
-                    f"T1 {TelegramBot._count(data, 't1_hit')} | "
-                    f"T2 {TelegramBot._count(data, 't2_hit')} | "
-                    f"T3 {TelegramBot._count(data, 't3_hit')} | "
-                    f"SL {TelegramBot._count(data, 'stop_loss')}"
-                )
-
-        score_data = summary.get("by_score", {})
-
-        if isinstance(score_data, dict) and score_data:
-            lines.extend(
-                [
-                    "━━━━━━━━━━━━━━━━━━",
-                    "<b>Ranking Score অনুযায়ী ফলাফল</b>",
-                ]
-            )
-
-            for bucket, data in sorted(
-                score_data.items(),
-                key=lambda item: str(item[0]),
-            ):
-                if not isinstance(data, dict):
-                    continue
-
-                lines.append(
-                    f"{escape(str(bucket)[:30])}: "
-                    f"মোট {TelegramBot._count(data, 'total')} | "
-                    f"T1 {TelegramBot._count(data, 't1_hit')} | "
-                    f"T3 {TelegramBot._count(data, 't3_hit')}"
-                )
-
-        quality_data = summary.get("by_entry_quality", {})
-
-        if isinstance(quality_data, dict) and quality_data:
-            lines.extend(
-                [
-                    "━━━━━━━━━━━━━━━━━━",
-                    "<b>Entry Quality অনুযায়ী ফলাফল</b>",
-                ]
-            )
-
-            for bucket, data in sorted(
-                quality_data.items(),
-                key=lambda item: str(item[0]),
-            ):
-                if not isinstance(data, dict):
-                    continue
-
-                lines.append(
-                    f"{escape(str(bucket)[:30])}: "
-                    f"মোট {TelegramBot._count(data, 'total')} | "
-                    f"T1 {TelegramBot._count(data, 't1_hit')} | "
-                    f"T3 {TelegramBot._count(data, 't3_hit')}"
-                )
-
-        lines.extend(
-            [
+            lines.extend([
                 "━━━━━━━━━━━━━━━━━━",
-                "<i>শুধু সম্পূর্ণ বন্ধ হওয়া candle দিয়ে ফলাফল মূল্যায়ন করা হয়।</i>",
-                "<i>একই candle-এ SL ও Target স্পর্শ করলে ফলাফল Ambiguous হিসেবে গণ্য হয়।</i>",
-                "<i>Active সংকেতকে Win বা Loss হিসেবে গণনা করা হয় না।</i>",
-                "<i>এটি অতীতের signal performance; ভবিষ্যৎ লাভের নিশ্চয়তা নয়।</i>",
-            ]
+                f"<b>{title}</b>",
+            ])
+
+            for bucket, metrics in sorted(
+                data.items(),
+                key=lambda item: str(item[0]),
+            ):
+                if not isinstance(metrics, dict):
+                    continue
+
+                label = escape(str(bucket)[:30])
+
+                lines.append(
+                    f"<b>{label}</b>\n"
+                    f"মোট: {count(metrics, 'total')} | "
+                    f"Active: {count(metrics, 'active')} | "
+                    f"T1: {count(metrics, 't1_hits')} | "
+                    f"T2: {count(metrics, 't2_hits')} | "
+                    f"T3: {count(metrics, 't3_hits')} | "
+                    f"SL: {count(metrics, 'stop_loss') + count(metrics, 'stop_loss_after_target')} | "
+                    f"Ambiguous: {count(metrics, 'ambiguous')}"
+                )
+
+        append_breakdown(
+            "Timeframe অনুযায়ী ফলাফল",
+            summary.get("timeframes"),
         )
 
-        return "\n".join(lines)
+        append_breakdown(
+            "Ranking Score অনুযায়ী ফলাফল",
+            summary.get("score_buckets"),
+        )
 
+        append_breakdown(
+            "Entry Quality অনুযায়ী ফলাফল",
+            summary.get("quality_buckets"),
+        )
+
+        lines.extend([
+            "━━━━━━━━━━━━━━━━━━",
+            "<i>শুধু সম্পূর্ণ বন্ধ হওয়া candle দিয়ে ফলাফল মূল্যায়ন করা হয়।</i>",
+            "<i>একই candle-এ SL ও Target স্পর্শ করলে Ambiguous হিসেবে গণ্য হয়।</i>",
+            "<i>Active সংকেতকে Win বা Loss হিসেবে গণনা করা হয় না।</i>",
+            "<i>এটি অতীতের signal performance; ভবিষ্যৎ লাভের নিশ্চয়তা নয়।</i>",
+        ])
+
+        return "\n".join(lines)
+        
     def send_tracker_report(
         self,
         summary: dict[str, Any],
