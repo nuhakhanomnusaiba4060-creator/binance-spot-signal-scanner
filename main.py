@@ -1,4 +1,3 @@
-```python
 """Main application entry point for Binance Spot Signal Scanner.
 
 Version: 1.5.2
