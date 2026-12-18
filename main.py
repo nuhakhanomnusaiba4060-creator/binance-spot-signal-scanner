@@ -1,7 +1,7 @@
-
+```python
 """Main application entry point for Binance Spot Signal Scanner.
 
-Version: 1.5.1
+Version: 1.5.2
 
 Features:
 - Binance Spot USDT BUY-only scanning.
@@ -14,6 +14,9 @@ Features:
 - Minimum T1 risk/reward ratio of 1:1.5.
 - ATR-based SL, T1, T2 and T3.
 - Database cooldown starts only after confirmed Telegram delivery.
+- Seven-day rolling signal performance tracker.
+- Closed-candle-only tracker evaluation.
+- Daily tracker report after 09:00 Bangladesh time.
 - Telegram scan report after every scan attempt.
 - Scan statistics and duration reporting.
 - Per-pair error handling.
@@ -26,9 +29,12 @@ import math
 import os
 import signal as system_signal
 import time
+
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -57,6 +63,9 @@ MINIMUM_RSI_FOR_SCREENING = 35.0
 MAXIMUM_RSI_FOR_SCREENING = 78.0
 MINIMUM_ATR_PERCENT = 0.05
 MAXIMUM_ATR_PERCENT = 12.0
+
+TRACKER_TIMEZONE = ZoneInfo("Asia/Dhaka")
+TRACKER_REPORT_HOUR = 9
 
 
 class BinanceSpotScanner:
@@ -223,17 +232,72 @@ class BinanceSpotScanner:
             return False
 
     @staticmethod
+    def _risk_value(
+        risk: Any,
+        primary_name: str,
+        fallback_names: tuple[str, ...] = (),
+        default: float | None = None,
+    ) -> float:
+        """Read a risk level while supporting compatible attribute names."""
+
+        value = getattr(risk, primary_name, None)
+
+        if value is None:
+            for name in fallback_names:
+                value = getattr(risk, name, None)
+
+                if value is not None:
+                    break
+
+        if value is None:
+            if default is None:
+                raise AttributeError(
+                    f"Risk object has no {primary_name} value."
+                )
+
+            value = default
+
+        result = float(value)
+
+        if not math.isfinite(result):
+            raise ValueError(
+                f"Invalid risk value: {primary_name}"
+            )
+
+        return result
+
+    @staticmethod
     def _database_signal(
         signal: Any,
         risk: Any,
         candle_time: Any,
     ) -> SimpleNamespace:
-        """Build the backward-compatible database signal record."""
+        """Build a database record with all tracker metadata."""
 
         timestamp = candle_time
 
         if hasattr(timestamp, "to_pydatetime"):
             timestamp = timestamp.to_pydatetime()
+
+        t1 = BinanceSpotScanner._risk_value(
+            risk,
+            "t1",
+            ("take_profit",),
+        )
+
+        t2 = BinanceSpotScanner._risk_value(
+            risk,
+            "t2",
+            ("take_profit_2", "second_take_profit"),
+            default=t1,
+        )
+
+        t3 = BinanceSpotScanner._risk_value(
+            risk,
+            "t3",
+            ("take_profit_3", "third_take_profit"),
+            default=t2,
+        )
 
         return SimpleNamespace(
             symbol=signal.symbol,
@@ -241,9 +305,22 @@ class BinanceSpotScanner:
             side="BUY",
             entry_price=float(risk.entry_price),
             stop_loss=float(risk.stop_loss),
-            take_profit=float(risk.take_profit),
+            take_profit=t1,
+            t1=t1,
+            t2=t2,
+            t3=t3,
             atr=float(signal.atr),
             timestamp=timestamp,
+            score=float(getattr(signal, "score", 0.0)),
+            entry_quality_score=float(
+                getattr(signal, "entry_quality_score", 0.0)
+            ),
+            relative_volume=float(
+                getattr(signal, "relative_volume", 0.0)
+            ),
+            setup_type=str(
+                getattr(signal, "setup_type", "UNKNOWN")
+            ),
         )
 
     @staticmethod
@@ -325,6 +402,7 @@ class BinanceSpotScanner:
                 )
                 return "alert_failed"
 
+            # Save only after confirmed Telegram delivery.
             self.database.save_signal(record)
 
             self.logger.info(
@@ -385,6 +463,318 @@ class BinanceSpotScanner:
 
         self._enriched_cache[key] = enriched
         return enriched
+
+    @staticmethod
+    def _to_utc_datetime(value: Any) -> datetime:
+        """Convert supported timestamp values into timezone-aware UTC."""
+
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+
+        if isinstance(value, str):
+            value = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+
+        if not isinstance(value, datetime):
+            raise TypeError(
+                f"Unsupported timestamp type: {type(value).__name__}"
+            )
+
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+
+        return value.astimezone(timezone.utc)
+
+    def _update_signal_tracker(self) -> None:
+        """Evaluate delivered signals using only fully closed candles."""
+
+        try:
+            self.database.purge_old_tracking()
+        except Exception:
+            self.logger.exception(
+                "Tracker retention cleanup failed."
+            )
+
+        try:
+            active_records = self.database.get_active_tracking()
+        except Exception:
+            self.logger.exception(
+                "Could not load active signal tracker records."
+            )
+            return
+
+        if not active_records:
+            return
+
+        grouped: dict[tuple[str, str], list[Any]] = {}
+
+        for record in active_records:
+            try:
+                key = (
+                    str(record["symbol"]).upper(),
+                    str(record["timeframe"]),
+                )
+                grouped.setdefault(key, []).append(record)
+
+            except (KeyError, TypeError):
+                self.logger.warning(
+                    "Skipping malformed tracker record: %r",
+                    record,
+                )
+
+        for (symbol, timeframe), records in grouped.items():
+            try:
+                candles = self.market_data.get_ohlcv(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    limit=1000,
+                )
+
+                if candles is None or candles.empty:
+                    continue
+
+                required_columns = {"high", "low"}
+
+                if not required_columns.issubset(candles.columns):
+                    self.logger.warning(
+                        "Tracker candle data missing high/low: %s %s",
+                        symbol,
+                        timeframe,
+                    )
+                    continue
+
+                for record in records:
+                    try:
+                        signal_time = self._to_utc_datetime(
+                            record["signal_time"]
+                        )
+
+                        last_value = record.get("last_candle_time")
+
+                        last_time = (
+                            self._to_utc_datetime(last_value)
+                            if last_value
+                            else signal_time
+                        )
+
+                        entry = float(record["entry_price"])
+                        stop = float(record["stop_loss"])
+                        t1 = float(record["t1"])
+                        t2 = float(record["t2"])
+                        t3 = float(record["t3"])
+
+                        max_high = float(
+                            record.get("max_high") or entry
+                        )
+
+                        mfe_percent = float(
+                            record.get("mfe_percent") or 0.0
+                        )
+
+                        t1_hit = bool(record.get("t1_hit"))
+                        t2_hit = bool(record.get("t2_hit"))
+                        t3_hit = bool(record.get("t3_hit"))
+
+                        status = str(
+                            record.get("status") or "ACTIVE"
+                        )
+
+                        if not (
+                            all(
+                                math.isfinite(value)
+                                for value in (
+                                    entry,
+                                    stop,
+                                    t1,
+                                    t2,
+                                    t3,
+                                    max_high,
+                                    mfe_percent,
+                                )
+                            )
+                            and 0 < stop < entry < t1 <= t2 <= t3
+                        ):
+                            self.logger.warning(
+                                "Invalid tracker price levels: %s %s id=%s",
+                                symbol,
+                                timeframe,
+                                record.get("id"),
+                            )
+                            continue
+
+                        changed = False
+
+                        # The signal candle itself is excluded.
+                        # Only candles newer than last_candle_time are evaluated.
+                        for candle_index, candle in candles.iterrows():
+                            candle_time = self._to_utc_datetime(
+                                candle_index
+                            )
+
+                            if candle_time <= signal_time:
+                                continue
+
+                            if candle_time <= last_time:
+                                continue
+
+                            high = float(candle["high"])
+                            low = float(candle["low"])
+
+                            if (
+                                not math.isfinite(high)
+                                or not math.isfinite(low)
+                                or high <= 0
+                                or low <= 0
+                                or high < low
+                            ):
+                                self.logger.warning(
+                                    "Invalid tracker candle: %s %s %s",
+                                    symbol,
+                                    timeframe,
+                                    candle_time.isoformat(),
+                                )
+                                continue
+
+                            previous_t1 = t1_hit
+                            previous_t2 = t2_hit
+                            previous_t3 = t3_hit
+
+                            hit_t1_now = high >= t1 and not t1_hit
+                            hit_t2_now = high >= t2 and not t2_hit
+                            hit_t3_now = high >= t3 and not t3_hit
+                            hit_stop_now = low <= stop
+
+                            any_target_now = (
+                                hit_t1_now
+                                or hit_t2_now
+                                or hit_t3_now
+                            )
+
+                            # OHLC cannot establish intrabar event order.
+                            if hit_stop_now and any_target_now:
+                                t1_hit = t1_hit or hit_t1_now
+                                t2_hit = t2_hit or hit_t2_now
+                                t3_hit = t3_hit or hit_t3_now
+
+                                status = "AMBIGUOUS"
+                                changed = True
+                                last_time = candle_time
+                                break
+
+                            if high > max_high:
+                                max_high = high
+
+                            current_mfe = (
+                                (max_high - entry) / entry
+                            ) * 100.0
+
+                            mfe_percent = max(
+                                mfe_percent,
+                                current_mfe,
+                            )
+
+                            t1_hit = t1_hit or hit_t1_now
+                            t2_hit = t2_hit or hit_t2_now
+                            t3_hit = t3_hit or hit_t3_now
+
+                            if hit_stop_now:
+                                if (
+                                    previous_t1
+                                    or previous_t2
+                                    or previous_t3
+                                ):
+                                    status = "STOP_LOSS_AFTER_TARGET"
+                                else:
+                                    status = "STOP_LOSS"
+
+                                changed = True
+                                last_time = candle_time
+                                break
+
+                            if hit_t3_now:
+                                status = "T3_HIT"
+                                changed = True
+                                last_time = candle_time
+                                break
+
+                            # T1/T2 are milestones, not terminal outcomes.
+                            # Persist each processed closed candle.
+                            changed = True
+                            last_time = candle_time
+
+                        if changed:
+                            self.database.update_tracking(
+                                tracking_id=record["id"],
+                                status=status,
+                                t1_hit=t1_hit,
+                                t2_hit=t2_hit,
+                                t3_hit=t3_hit,
+                                mfe_percent=mfe_percent,
+                                max_high=max_high,
+                                last_candle_time=last_time,
+                            )
+
+                    except Exception:
+                        self.logger.exception(
+                            "Failed to update tracker record id=%s",
+                            record.get("id"),
+                        )
+
+            except Exception:
+                self.logger.exception(
+                    "Tracker candle retrieval failed for %s %s",
+                    symbol,
+                    timeframe,
+                )
+
+    def _send_daily_tracker_report(self) -> bool:
+        """Send one tracker summary per Bangladesh calendar day after 09:00."""
+
+        now = datetime.now(TRACKER_TIMEZONE)
+
+        if now.hour < TRACKER_REPORT_HOUR:
+            return False
+
+        if not self._telegram_is_enabled():
+            return False
+
+        report_date = now.date().isoformat()
+
+        try:
+            previous_report_date = (
+                self.database.get_last_daily_report_date()
+            )
+
+            if previous_report_date == report_date:
+                return False
+
+            summary = self.database.get_tracker_summary()
+
+            sent = self.telegram.send_tracker_report(summary)
+
+            if sent is not True:
+                self.logger.warning(
+                    "Daily tracker report delivery was not confirmed."
+                )
+                return False
+
+            self.database.set_last_daily_report_date(
+                report_date
+            )
+
+            self.logger.info(
+                "Daily tracker report delivered for %s.",
+                report_date,
+            )
+
+            return True
+
+        except Exception:
+            self.logger.exception(
+                "Daily tracker report failed."
+            )
+            return False
 
     def _select_top100_symbols(
         self,
@@ -596,7 +986,6 @@ class BinanceSpotScanner:
 
                 score = 0.0
 
-                # Trend: ranking advantage, not a mandatory BUY condition.
                 if fast_ema > slow_ema:
                     score += 2.5
 
@@ -610,9 +999,6 @@ class BinanceSpotScanner:
                 ):
                     score += 1.5
 
-                # Missing RVOL is not treated as a failed market condition.
-                # It receives no RVOL bonus, but other valid indicators
-                # can still rank the symbol.
                 rvol_column = None
 
                 if "relative_volume" in data.columns:
@@ -1097,6 +1483,21 @@ class BinanceSpotScanner:
                 error_message=error_message,
             )
 
+            # Tracker work is independent of the market scan result.
+            try:
+                self._update_signal_tracker()
+            except Exception:
+                self.logger.exception(
+                    "Unexpected signal tracker update failure."
+                )
+
+            try:
+                self._send_daily_tracker_report()
+            except Exception:
+                self.logger.exception(
+                    "Unexpected daily tracker report failure."
+                )
+
         return stats
 
     def request_stop(self, *_: Any) -> None:
@@ -1209,3 +1610,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
