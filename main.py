@@ -1,12 +1,13 @@
 
 """Main application entry point for Binance Spot Signal Scanner.
 
-Version: 1.5.0
+Version: 1.5.1
 
 Features:
 - Binance Spot USDT BUY-only scanning.
 - Fresh Top 300 selection on every scan.
 - Balanced Top 300 -> Top 100 -> Top 50 screening.
+- Detailed screening data-quality diagnostics.
 - Original EMA/RSI entry rules preserved.
 - Candidate ranking before Telegram delivery.
 - Maximum five unique BUY alerts per scan.
@@ -51,7 +52,6 @@ TOP_50_LIMIT = 50
 MINIMUM_RANKING_SCORE = 7.0
 MINIMUM_T1_RISK_REWARD_RATIO = 1.5
 
-# Screening limits are deliberately balanced.
 MAXIMUM_SPREAD_PERCENT = 0.80
 MINIMUM_RSI_FOR_SCREENING = 35.0
 MAXIMUM_RSI_FOR_SCREENING = 78.0
@@ -390,7 +390,7 @@ class BinanceSpotScanner:
         self,
         symbols: list[str],
     ) -> list[str]:
-        """Rank the fresh Top 300 using liquidity, spread and activity."""
+        """Rank Top 300 and log the exact reasons for rejected data."""
 
         tickers = self.client.get_24h_tickers()
 
@@ -400,81 +400,108 @@ class BinanceSpotScanner:
             )
 
         ticker_map = {
-            str(item.get("symbol", "")).upper(): item
+            str(item.get("symbol", "")).strip().upper(): item
             for item in tickers
             if isinstance(item, dict)
+        }
+
+        reasons = {
+            "missing_ticker": 0,
+            "invalid_volume": 0,
+            "invalid_activity": 0,
+            "invalid_bid_ask": 0,
+            "excessive_spread": 0,
         }
 
         ranked: list[tuple[str, float]] = []
 
         for symbol in symbols:
-            item = ticker_map.get(symbol.upper())
+            item = ticker_map.get(symbol.strip().upper())
 
             if item is None:
+                reasons["missing_ticker"] += 1
                 continue
 
             try:
                 quote_volume = float(item["quoteVolume"])
-                trade_count = int(item["count"])
-                bid = float(item["bidPrice"])
-                ask = float(item["askPrice"])
-
-                values = (quote_volume, bid, ask)
-
-                if not all(math.isfinite(value) for value in values):
-                    continue
-
-                if (
-                    quote_volume <= 0
-                    or trade_count <= 0
-                    or bid <= 0
-                    or ask < bid
-                ):
-                    continue
-
-                mid_price = (bid + ask) / 2.0
-
-                if mid_price <= 0:
-                    continue
-
-                spread_percent = (
-                    (ask - bid) / mid_price
-                ) * 100.0
-
-                # বাদ যাবে শুধু অস্বাভাবিক বেশি Spread।
-                if spread_percent > MAXIMUM_SPREAD_PERCENT:
-                    continue
-
-                volume_score = math.log10(
-                    max(quote_volume, 1.0)
-                )
-
-                activity_score = math.log10(
-                    max(trade_count, 1)
-                )
-
-                spread_score = max(
-                    0.0,
-                    1.0 - (
-                        spread_percent / MAXIMUM_SPREAD_PERCENT
-                    ),
-                )
-
-                # Volume প্রধান, তবে Activity ও Spread-ও গুরুত্বপূর্ণ।
-                quality_score = (
-                    volume_score * 0.60
-                    + activity_score * 0.25
-                    + spread_score * 0.15
-                )
-
-                ranked.append((symbol, quality_score))
-
             except (KeyError, TypeError, ValueError, OverflowError):
+                reasons["invalid_volume"] += 1
                 continue
 
+            if not math.isfinite(quote_volume) or quote_volume <= 0:
+                reasons["invalid_volume"] += 1
+                continue
+
+            try:
+                trade_count = int(item["count"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                reasons["invalid_activity"] += 1
+                continue
+
+            if trade_count <= 0:
+                reasons["invalid_activity"] += 1
+                continue
+
+            try:
+                bid = float(item["bidPrice"])
+                ask = float(item["askPrice"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                reasons["invalid_bid_ask"] += 1
+                continue
+
+            if (
+                not math.isfinite(bid)
+                or not math.isfinite(ask)
+                or bid <= 0
+                or ask <= 0
+                or ask < bid
+            ):
+                reasons["invalid_bid_ask"] += 1
+                continue
+
+            mid_price = (ask + bid) / 2.0
+
+            if not math.isfinite(mid_price) or mid_price <= 0:
+                reasons["invalid_bid_ask"] += 1
+                continue
+
+            spread_percent = (
+                (ask - bid) / mid_price
+            ) * 100.0
+
+            if not math.isfinite(spread_percent):
+                reasons["invalid_bid_ask"] += 1
+                continue
+
+            if spread_percent > MAXIMUM_SPREAD_PERCENT:
+                reasons["excessive_spread"] += 1
+                continue
+
+            volume_score = math.log10(
+                max(quote_volume, 1.0)
+            )
+
+            activity_score = math.log10(
+                max(trade_count, 1)
+            )
+
+            spread_score = max(
+                0.0,
+                1.0 - (
+                    spread_percent / MAXIMUM_SPREAD_PERCENT
+                ),
+            )
+
+            quality_score = (
+                volume_score * 0.60
+                + activity_score * 0.25
+                + spread_score * 0.15
+            )
+
+            ranked.append((symbol, quality_score))
+
         ranked.sort(
-            key=lambda item: item[1],
-            reverse=True,
+            key=lambda item: (-item[1], item[0])
         )
 
         selected = [
@@ -482,11 +509,20 @@ class BinanceSpotScanner:
             for symbol, _ in ranked[:TOP_100_LIMIT]
         ]
 
+        rejected = len(symbols) - len(selected)
+
         self.logger.info(
-            "Top 100 screening: input=%d selected=%d missing_or_invalid=%d",
+            "Top 100 screening: input=%d selected=%d rejected=%d "
+            "missing_ticker=%d invalid_volume=%d invalid_activity=%d "
+            "invalid_bid_ask=%d excessive_spread=%d",
             len(symbols),
             len(selected),
-            len(symbols) - len(selected),
+            rejected,
+            reasons["missing_ticker"],
+            reasons["invalid_volume"],
+            reasons["invalid_activity"],
+            reasons["invalid_bid_ask"],
+            reasons["excessive_spread"],
         )
 
         return selected
@@ -495,7 +531,14 @@ class BinanceSpotScanner:
         self,
         symbols: list[str],
     ) -> list[str]:
-        """Rank Top 100 using balanced 1h trend and market quality."""
+        """Rank Top 100 using 1h trend and data-quality diagnostics."""
+
+        reasons = {
+            "missing_data": 0,
+            "missing_columns": 0,
+            "invalid_indicators": 0,
+            "invalid_rvol": 0,
+        }
 
         ranked: list[tuple[str, float]] = []
 
@@ -507,6 +550,7 @@ class BinanceSpotScanner:
                 )
 
                 if data is None or data.empty:
+                    reasons["missing_data"] += 1
                     continue
 
                 required = {
@@ -518,15 +562,20 @@ class BinanceSpotScanner:
                 }
 
                 if not required.issubset(data.columns):
+                    reasons["missing_columns"] += 1
                     continue
 
                 row = data.iloc[-1]
 
-                close = float(row["close"])
-                fast_ema = float(row["ema_9"])
-                slow_ema = float(row["ema_21"])
-                rsi = float(row["rsi_14"])
-                atr = float(row["atr_14"])
+                try:
+                    close = float(row["close"])
+                    fast_ema = float(row["ema_9"])
+                    slow_ema = float(row["ema_21"])
+                    rsi = float(row["rsi_14"])
+                    atr = float(row["atr_14"])
+                except (TypeError, ValueError, OverflowError):
+                    reasons["invalid_indicators"] += 1
+                    continue
 
                 values = (
                     close,
@@ -536,28 +585,13 @@ class BinanceSpotScanner:
                     atr,
                 )
 
-                if not all(math.isfinite(value) for value in values):
-                    continue
-
                 if (
-                    close <= 0
+                    not all(math.isfinite(value) for value in values)
+                    or close <= 0
                     or atr <= 0
                     or not 0 <= rsi <= 100
                 ):
-                    continue
-
-                rvol = 0.0
-
-                if "relative_volume" in data.columns:
-                    rvol = float(
-                        data["relative_volume"].iloc[-1]
-                    )
-                elif "rvol_20" in data.columns:
-                    rvol = float(
-                        data["rvol_20"].iloc[-1]
-                    )
-
-                if not math.isfinite(rvol) or rvol < 0:
+                    reasons["invalid_indicators"] += 1
                     continue
 
                 score = 0.0
@@ -569,7 +603,6 @@ class BinanceSpotScanner:
                 if close > slow_ema:
                     score += 2.5
 
-                # Broad RSI range avoids rejecting ordinary early recovery.
                 if (
                     MINIMUM_RSI_FOR_SCREENING
                     <= rsi
@@ -577,10 +610,31 @@ class BinanceSpotScanner:
                 ):
                     score += 1.5
 
-                if rvol >= 0.6:
-                    score += 1.5
-                elif rvol >= 0.3:
-                    score += 0.75
+                # Missing RVOL is not treated as a failed market condition.
+                # It receives no RVOL bonus, but other valid indicators
+                # can still rank the symbol.
+                rvol_column = None
+
+                if "relative_volume" in data.columns:
+                    rvol_column = "relative_volume"
+                elif "rvol_20" in data.columns:
+                    rvol_column = "rvol_20"
+
+                if rvol_column is not None:
+                    try:
+                        rvol = float(data[rvol_column].iloc[-1])
+                    except (TypeError, ValueError, OverflowError):
+                        reasons["invalid_rvol"] += 1
+                        continue
+
+                    if not math.isfinite(rvol) or rvol < 0:
+                        reasons["invalid_rvol"] += 1
+                        continue
+
+                    if rvol >= 0.6:
+                        score += 1.5
+                    elif rvol >= 0.3:
+                        score += 0.75
 
                 atr_percent = (atr / close) * 100.0
 
@@ -594,15 +648,18 @@ class BinanceSpotScanner:
                 ranked.append((symbol, score))
 
             except Exception:
+                reasons["missing_data"] += 1
+
                 self.logger.warning(
-                    "1h screening data unavailable for %s",
+                    "1h screening failed for %s",
                     symbol,
+                    exc_info=True,
                 )
+
                 continue
 
         ranked.sort(
-            key=lambda item: item[1],
-            reverse=True,
+            key=lambda item: (-item[1], item[0])
         )
 
         selected = [
@@ -610,11 +667,21 @@ class BinanceSpotScanner:
             for symbol, _ in ranked[:TOP_50_LIMIT]
         ]
 
+        unavailable = len(symbols) - len(ranked)
+
         self.logger.info(
-            "Top 50 screening: input=%d selected=%d unavailable=%d",
+            "Top 50 screening: input=%d selected=%d unavailable=%d "
+            "missing_data=%d missing_columns=%d "
+            "invalid_indicators=%d invalid_rvol=%d "
+            "ranked=%d",
             len(symbols),
             len(selected),
-            len(symbols) - len(selected),
+            unavailable,
+            reasons["missing_data"],
+            reasons["missing_columns"],
+            reasons["invalid_indicators"],
+            reasons["invalid_rvol"],
+            len(ranked),
         )
 
         return selected
@@ -648,7 +715,6 @@ class BinanceSpotScanner:
             else None
         )
 
-        # Existing fail-closed rule for missing higher timeframe data.
         if (
             higher_timeframe
             and (higher_data is None or higher_data.empty)
@@ -702,7 +768,6 @@ class BinanceSpotScanner:
         ):
             return "below_score"
 
-        # Live price is requested only for potential BUY candidates.
         try:
             live_price = self.client.get_ticker_price(symbol)
 
@@ -730,7 +795,6 @@ class BinanceSpotScanner:
 
             return "stale_entry"
 
-        # Preserve the existing live-entry validation.
         detected = self.signal_engine.detect_signal(
             data=enriched,
             symbol=symbol,
@@ -812,7 +876,6 @@ class BinanceSpotScanner:
         self._collecting_candidates = True
 
         try:
-            # Force fresh Top 300 list on every scan.
             top300 = self.client.get_usdt_symbols(
                 limit=TOP_300_LIMIT,
                 refresh=True,
@@ -827,29 +890,26 @@ class BinanceSpotScanner:
                 )
 
             else:
-                # Stage 1: liquidity, volume, spread and activity.
                 top100 = self._select_top100_symbols(top300)
                 stats["top100"] = len(top100)
 
                 if not top100:
                     status = "WARNING"
                     error_message = (
-                        "Top 100 screening-এ পর্যাপ্ত যাচাইকৃত Market Data পাওয়া যায়নি।"
+                        "Top 100 screening-এ যাচাইকৃত Market Data পাওয়া যায়নি।"
                     )
 
                 else:
-                    # Stage 2: balanced 1h trend and risk ranking.
                     top50 = self._select_top50_symbols(top100)
                     stats["top50"] = len(top50)
 
                     if not top50:
                         status = "WARNING"
                         error_message = (
-                            "Top 50 screening-এ পর্যাপ্ত যাচাইকৃত 1h Data পাওয়া যায়নি।"
+                            "Top 50 screening-এ যাচাইকৃত 1h Data পাওয়া যায়নি।"
                         )
 
                     else:
-                        # Higher timeframe first; cached data is reused.
                         timeframe_order = [
                             tf
                             for tf in ("1h", "15m", "5m")
@@ -891,7 +951,6 @@ class BinanceSpotScanner:
                             reverse=True,
                         )
 
-                        # One alert per symbol, choosing its best timeframe.
                         unique_candidates = []
                         seen_symbols = set()
 
@@ -942,7 +1001,6 @@ class BinanceSpotScanner:
                                 elif result == "alert_failed":
                                     stats["errors"] += 1
 
-                            # Only actually delivered BUY symbols are excluded.
                             unique_watchlist = {}
 
                             for item in self._watchlist_results:
