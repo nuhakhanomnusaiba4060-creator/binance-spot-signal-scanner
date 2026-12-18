@@ -1,4 +1,3 @@
-
 """Tests for Binance Top 300 Spot USDT symbol selection."""
 
 from __future__ import annotations
@@ -82,7 +81,6 @@ class BinanceTop300SelectionTests(unittest.TestCase):
         result = self.client.get_usdt_symbols()
 
         self.assertEqual(result, ["BTCUSDT", "ETHUSDT"])
-
         self.assertNotIn("GSBUSDT", result)
         self.assertNotIn("ASMLBUSDT", result)
         self.assertNotIn("USDCUSDT", result)
@@ -148,6 +146,26 @@ class BinanceTop300SelectionTests(unittest.TestCase):
         self.tickers[-1]["quoteVolume"] = "nan"
 
         self.add_pair("ZEROUSDT", "ZERO", 0)
+
+        result = self.client.get_usdt_symbols()
+
+        self.assertEqual(result, ["BTCUSDT"])
+
+    def test_does_not_exclude_legitimate_symbols_ending_in_up(self) -> None:
+        self.add_pair("PUMPUSDT", "PUMP", 9000000)
+        self.add_pair("BTCUSDT", "BTC", 8000000)
+
+        result = self.client.get_usdt_symbols()
+
+        self.assertIn("PUMPUSDT", result)
+        self.assertIn("BTCUSDT", result)
+
+    def test_excludes_known_leveraged_tokens(self) -> None:
+        self.add_pair("BTCUPUSDT", "BTCUP", 9000000)
+        self.add_pair("BTCDOWNUSDT", "BTCDOWN", 8000000)
+        self.add_pair("ETHBULLUSDT", "ETHBULL", 7000000)
+        self.add_pair("ETHBEARUSDT", "ETHBEAR", 6000000)
+        self.add_pair("BTCUSDT", "BTC", 5000000)
 
         result = self.client.get_usdt_symbols()
 
