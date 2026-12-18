@@ -1,3 +1,4 @@
+
 """Binance public Spot API client with Top USDT volume selection."""
 
 from __future__ import annotations
@@ -21,21 +22,26 @@ class BinanceClient:
     TOP_SYMBOL_LIMIT = 300
     SYMBOL_CACHE_SECONDS = 3600
 
-    # Explicitly identified tokenized securities / non-crypto base assets.
-    # Do not use a blanket "ends with B" rule: legitimate crypto assets
-    # such as BNB would otherwise be excluded.
+    # Explicitly identified non-crypto and unsuitable base assets.
+    # Avoid generic suffix filtering because legitimate crypto assets
+    # may end with UP, DOWN, BULL or BEAR.
     EXCLUDED_BASE_ASSETS = {
         # Tokenized stock / security products
         "GSB",
         "ASMLB",
         "SHAZB",
-        "SQQQB",  # Tokenized SQQQ ETF spot product
+        "SQQQB",
 
-        # TradFi / ETF underlyings used by Binance perpetual contracts
-        # These are not genuine crypto assets and must never enter Spot scans.
+        # TradFi / ETF-linked assets
         "SQQQ",
         "TQQQ",
         "MVLL",
+
+        # Explicit leveraged-token exclusions
+        "BTCUP",
+        "BTCDOWN",
+        "ETHBULL",
+        "ETHBEAR",
 
         # Stablecoins and fiat-pegged assets
         "USDT",
@@ -62,8 +68,6 @@ class BinanceClient:
         "USD1",
     }
 
-    # Symbol-level exclusions are useful when a product's base-asset naming
-    # is ambiguous. Extend through EXCLUDED_SYMBOLS without code changes.
     EXCLUDED_SYMBOLS = {
         "GSBUSDT",
         "ASMLBUSDT",
@@ -72,14 +76,11 @@ class BinanceClient:
         "SQQQBUSDT",
         "TQQQUSDT",
         "MVLLUSDT",
+        "BTCUPUSDT",
+        "BTCDOWNUSDT",
+        "ETHBULLUSDT",
+        "ETHBEARUSDT",
     }
-
-    LEVERAGED_SUFFIXES = (
-        "UP",
-        "DOWN",
-        "BULL",
-        "BEAR",
-    )
 
     def __init__(
         self,
@@ -131,6 +132,8 @@ class BinanceClient:
         endpoint: str,
         params: dict[str, Any] | None = None,
     ) -> Any:
+        """Send a public Binance API request with retry handling."""
+
         url = f"{self.base_url}{endpoint}"
 
         for attempt in range(self.max_retries + 1):
@@ -183,19 +186,20 @@ class BinanceClient:
         return result
 
     def _is_excluded_asset(self, base_asset: str) -> bool:
-        """Reject known non-crypto and leveraged token base assets."""
+        """Reject explicitly excluded base assets only."""
 
         asset = base_asset.strip().upper()
 
-        if not asset or asset in self._excluded_assets:
+        if not asset:
             return True
 
-        return asset.endswith(self.LEVERAGED_SUFFIXES)
+        return asset in self._excluded_assets
 
     def _is_excluded_symbol(self, symbol: str) -> bool:
-        """Reject explicitly excluded symbols and leveraged-token pairs."""
+        """Reject explicitly excluded symbols and base assets."""
 
         normalized = symbol.strip().upper()
+
         if not normalized or normalized in self._excluded_symbols:
             return True
 
@@ -256,7 +260,7 @@ class BinanceClient:
                 and math.isfinite(quote_volume)
                 and quote_volume > 0
             ):
-                ticker_volume[symbol.upper()] = quote_volume
+                ticker_volume[symbol.strip().upper()] = quote_volume
 
         eligible: list[tuple[str, float]] = []
 
@@ -287,6 +291,7 @@ class BinanceClient:
                 continue
 
             quote_volume = ticker_volume.get(normalized_symbol)
+
             if quote_volume is None:
                 continue
 
@@ -322,7 +327,9 @@ class BinanceClient:
             raise ValueError("Only USDT pairs are supported.")
 
         if self._is_excluded_symbol(symbol):
-            raise ValueError("Excluded or non-crypto symbols are not supported.")
+            raise ValueError(
+                "Excluded or non-crypto symbols are not supported."
+            )
 
         if not 1 <= limit <= 1000:
             raise ValueError("Kline limit must be between 1 and 1000.")
@@ -345,26 +352,35 @@ class BinanceClient:
         """Get latest public Spot price for one eligible symbol."""
 
         symbol = str(symbol).strip().upper()
+
         if not symbol.endswith("USDT"):
             raise ValueError("Only USDT trading pairs are supported.")
 
         if self._is_excluded_symbol(symbol):
-            raise ValueError("Excluded or non-crypto symbols are not supported.")
+            raise ValueError(
+                "Excluded or non-crypto symbols are not supported."
+            )
 
         result = self._request(
             "/api/v3/ticker/price",
             {"symbol": symbol},
         )
+
         if not isinstance(result, dict) or result.get("symbol") != symbol:
             raise BinanceAPIError("Invalid ticker price response.")
 
         try:
             price = float(result["price"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise BinanceAPIError("Invalid ticker price value.") from exc
+            raise BinanceAPIError(
+                "Invalid ticker price value."
+            ) from exc
 
         if not math.isfinite(price) or price <= 0:
-            raise BinanceAPIError("Ticker price must be positive and finite.")
+            raise BinanceAPIError(
+                "Ticker price must be positive and finite."
+            )
+
         return price
 
     def get_ticker_prices(self) -> dict[str, float]:
