@@ -141,7 +141,14 @@ class BinanceSpotScanner:
                 4.0,
             ),
         )
-
+        # Wider ATR levels for 5m and 15m Spot BUY signals.
+        self.short_timeframe_risk_manager = RiskManager(
+            stop_loss_multiplier=2.0,
+            take_profit_multiplier=3.0,
+            t2_multiplier=4.0,
+            t3_multiplier=5.0,
+        )
+        
         self.database = SignalDatabase(
             database_path=str(database_path),
             cooldown_hours=self.settings.cooldown_hours,
