@@ -429,43 +429,97 @@ class SignalDatabase:
 
         records = [dict(row) for row in rows]
 
-        def summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
+        def summarize(
+            items: list[dict[str, Any]],
+        ) -> dict[str, Any]:
             total = len(items)
-            active = sum(row["status"] == "ACTIVE" for row in items)
-            ambiguous = sum(
-                row["status"] == "AMBIGUOUS" for row in items
-            )
-            stopped = sum(
-                row["status"] in {
-                    "STOP_LOSS",
-                    "STOP_LOSS_AFTER_TARGET",
-                }
+
+            active = sum(
+                row["status"] == "ACTIVE"
                 for row in items
             )
-            t3 = sum(row["t3_hit"] == 1 for row in items)
-            t2 = sum(row["t2_hit"] == 1 for row in items)
-            t1 = sum(row["t1_hit"] == 1 for row in items)
+
+            ambiguous = sum(
+                row["status"] == "AMBIGUOUS"
+                for row in items
+            )
+
+            stop_loss = sum(
+                row["status"] == "STOP_LOSS"
+                for row in items
+            )
+
+            stop_loss_after_target = sum(
+                row["status"] == "STOP_LOSS_AFTER_TARGET"
+                for row in items
+            )
+
+            t1_hits = sum(
+                bool(row["t1_hit"])
+                for row in items
+            )
+
+            t2_hits = sum(
+                bool(row["t2_hit"])
+                for row in items
+            )
+
+            t3_hits = sum(
+                bool(row["t3_hit"])
+                for row in items
+            )
 
             resolved = total - active - ambiguous
+
+            mfe_values = []
+
+for row in items:
+    try:
+        value = float(row["mfe_percent"])
+        if math.isfinite(value):
+            mfe_values.append(value)
+    except (TypeError, ValueError):
+        continue
+            average_mfe = (
+                sum(mfe_values) / len(mfe_values)
+                if mfe_values
+                else 0.0
+            )
 
             return {
                 "total": total,
                 "active": active,
-                "ambiguous": ambiguous,
+                "completed": resolved,
                 "resolved": resolved,
-                "stop_loss": stopped,
-                "t1_hits": t1,
-                "t2_hits": t2,
-                "t3_hits": t3,
-                "t1_rate": (t1 / total * 100) if total else 0.0,
-                "t2_rate": (t2 / total * 100) if total else 0.0,
-                "t3_rate": (t3 / total * 100) if total else 0.0,
+                "ambiguous": ambiguous,
+                "stop_loss": stop_loss,
+                "stop_loss_after_target": stop_loss_after_target,
+                "t1_hits": t1_hits,
+                "t2_hits": t2_hits,
+                "t3_hits": t3_hits,
+                "average_mfe_percent": average_mfe,
+                "t1_rate": (
+                    t1_hits / total * 100
+                    if total else 0.0
+                ),
+                "t2_rate": (
+                    t2_hits / total * 100
+                    if total else 0.0
+                ),
+                "t3_rate": (
+                    t3_hits / total * 100
+                    if total else 0.0
+                ),
             }
 
-        timeframes: dict[str, Any] = {}
+        timeframes = {}
+
         for timeframe in ("5m", "15m", "1h"):
             timeframes[timeframe] = summarize(
-                [row for row in records if row["timeframe"] == timeframe]
+                [
+                    row for row in records
+                    if row["timeframe"] == timeframe
+                ]
             )
 
         score_buckets = {
@@ -473,6 +527,7 @@ class SignalDatabase:
             "7.50-7.99": [],
             "8.00+": [],
         }
+
         quality_buckets = {
             "6.50-6.99": [],
             "7.00-7.99": [],
@@ -485,20 +540,24 @@ class SignalDatabase:
 
             if score < 7.5:
                 score_buckets["7.00-7.49"].append(row)
-            elif score < 8:
+            elif score < 8.0:
                 score_buckets["7.50-7.99"].append(row)
             else:
                 score_buckets["8.00+"].append(row)
 
-            if quality < 7:
+            if quality < 7.0:
                 quality_buckets["6.50-6.99"].append(row)
-            elif quality < 8:
+            elif quality < 8.0:
                 quality_buckets["7.00-7.99"].append(row)
             else:
                 quality_buckets["8.00+"].append(row)
 
+        overall = summarize(records)
+
+        # Preserve the original structure while providing
+        # explicit keys required by Telegram reporting.
         return {
-            "overall": summarize(records),
+            "overall": overall,
             "timeframes": timeframes,
             "score_buckets": {
                 key: summarize(value)
@@ -509,7 +568,6 @@ class SignalDatabase:
                 for key, value in quality_buckets.items()
             },
         }
-
     def get_last_daily_report_date(self) -> str | None:
         with self._connect() as connection:
             row = connection.execute(
