@@ -1,3 +1,4 @@
+
 """Bengali Telegram notification service for BUY-only Binance Spot signals."""
 
 from __future__ import annotations
@@ -464,7 +465,7 @@ class TelegramBot:
         message = self.format_signal(signal, risk)
         return self.send_message(message)
 
-@staticmethod
+    @staticmethod
     def format_tracker_report(
         summary: dict[str, Any],
     ) -> str:
@@ -589,7 +590,7 @@ class TelegramBot:
         ])
 
         return "\n".join(lines)
-        
+
     def send_tracker_report(
         self,
         summary: dict[str, Any],
