@@ -1,4 +1,3 @@
-
 """SQLite storage, signal cooldown and rolling seven-day performance tracking."""
 
 from __future__ import annotations
@@ -177,6 +176,7 @@ class SignalDatabase:
             return False
 
         last_signal_time = self._parse_timestamp(row["signal_time"])
+
         return current_time < last_signal_time + self.cooldown
 
     def save_signal(self, signal: Any) -> int:
@@ -191,10 +191,22 @@ class SignalDatabase:
         timeframe = str(signal.timeframe)
         side = str(signal.side).upper()
 
-        entry = self._finite_positive(signal.entry_price, "entry_price")
-        stop = self._finite_positive(signal.stop_loss, "stop_loss")
-        t1 = self._finite_positive(signal.take_profit, "take_profit")
-        atr = self._finite_positive(signal.atr, "atr")
+        entry = self._finite_positive(
+            signal.entry_price,
+            "entry_price",
+        )
+        stop = self._finite_positive(
+            signal.stop_loss,
+            "stop_loss",
+        )
+        t1 = self._finite_positive(
+            signal.take_profit,
+            "take_profit",
+        )
+        atr = self._finite_positive(
+            signal.atr,
+            "atr",
+        )
 
         t2 = self._finite_positive(
             getattr(signal, "t2", t1),
@@ -225,7 +237,11 @@ class SignalDatabase:
             getattr(signal, "setup_type", "UNKNOWN")
         )
 
-        metrics = (ranking_score, entry_quality, relative_volume)
+        metrics = (
+            ranking_score,
+            entry_quality,
+            relative_volume,
+        )
 
         if not all(math.isfinite(value) for value in metrics):
             raise ValueError("Signal tracking metrics must be finite")
@@ -306,7 +322,7 @@ class SignalDatabase:
             return signal_id
 
     def get_active_tracking(self) -> list[dict[str, Any]]:
-        """Return active tracker records, newest first."""
+        """Return active tracker records, oldest first."""
 
         with self._connect() as connection:
             rows = connection.execute(
@@ -388,6 +404,7 @@ class SignalDatabase:
         current = self._parse_timestamp(
             now or datetime.now(timezone.utc)
         )
+
         cutoff = (
             current - timedelta(days=TRACKER_RETENTION_DAYS)
         ).isoformat()
@@ -473,13 +490,16 @@ class SignalDatabase:
 
             mfe_values = []
 
-for row in items:
-    try:
-        value = float(row["mfe_percent"])
-        if math.isfinite(value):
-            mfe_values.append(value)
-    except (TypeError, ValueError):
-        continue
+            for row in items:
+                try:
+                    value = float(row["mfe_percent"])
+
+                    if math.isfinite(value):
+                        mfe_values.append(value)
+
+                except (TypeError, ValueError, OverflowError):
+                    continue
+
             average_mfe = (
                 sum(mfe_values) / len(mfe_values)
                 if mfe_values
@@ -554,8 +574,6 @@ for row in items:
 
         overall = summarize(records)
 
-        # Preserve the original structure while providing
-        # explicit keys required by Telegram reporting.
         return {
             "overall": overall,
             "timeframes": timeframes,
@@ -568,6 +586,7 @@ for row in items:
                 for key, value in quality_buckets.items()
             },
         }
+
     def get_last_daily_report_date(self) -> str | None:
         with self._connect() as connection:
             row = connection.execute(
