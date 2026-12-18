@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import math
-import time
 
 import pandas as pd
 
@@ -52,9 +51,7 @@ class MarketDataProvider:
             raise ValueError("candle_limit must be an integer")
 
         if candle_limit < 30 or candle_limit > 1000:
-            raise ValueError(
-                "candle_limit must be between 30 and 1000"
-            )
+            raise ValueError("candle_limit must be between 30 and 1000")
 
         self.client = client
         self.candle_limit = candle_limit
@@ -84,9 +81,7 @@ class MarketDataProvider:
                     f"Non-finite {column} values received for {symbol}"
                 )
 
-        prices = data[
-            ["open", "high", "low", "close"]
-        ]
+        prices = data[["open", "high", "low", "close"]]
 
         if (prices <= 0).any().any():
             raise MarketDataError(
@@ -116,6 +111,51 @@ class MarketDataProvider:
                 f"Invalid candle timestamps received for {symbol}"
             )
 
+        if data["open_time"].duplicated().any():
+            raise MarketDataError(
+                f"Duplicate candle timestamps received for {symbol}"
+            )
+
+        if not data["open_time"].is_monotonic_increasing:
+            raise MarketDataError(
+                f"Unsorted candle timestamps received for {symbol}"
+            )
+
+    def _get_server_time_ms(self) -> int:
+        """Get Binance server time to avoid local clock drift."""
+
+        try:
+            if hasattr(self.client, "get_server_time"):
+                response = self.client.get_server_time()
+            elif hasattr(self.client, "get_time"):
+                response = self.client.get_time()
+            else:
+                raise MarketDataError(
+                    "Binance client does not expose a server-time method"
+                )
+
+            if isinstance(response, dict):
+                server_time = response.get("serverTime")
+                if server_time is None:
+                    server_time = response.get("server_time")
+            else:
+                server_time = response
+
+            server_time = int(server_time)
+
+            if server_time <= 0:
+                raise ValueError("Invalid Binance server timestamp")
+
+            return server_time
+
+        except MarketDataError:
+            raise
+
+        except Exception as exc:
+            raise MarketDataError(
+                f"Failed to obtain Binance server time: {exc}"
+            ) from exc
+
     def get_ohlcv(
         self,
         symbol: str,
@@ -142,7 +182,9 @@ class MarketDataProvider:
             or requested_limit < 30
             or requested_limit > 1000
         ):
-            raise ValueError("limit must be an integer between 30 and 1000")
+            raise ValueError(
+                "limit must be an integer between 30 and 1000"
+            )
 
         try:
             raw_klines = self.client.get_klines(
@@ -159,6 +201,10 @@ class MarketDataProvider:
             raise MarketDataError(
                 f"No market data received for {symbol} {timeframe}"
             )
+
+        # Fail closed: if Binance server time is unavailable,
+        # do not guess candle closure using the local system clock.
+        server_time_ms = self._get_server_time_ms()
 
         try:
             data = pd.DataFrame(
@@ -179,10 +225,10 @@ class MarketDataProvider:
                 )
 
             # Binance close_time is the final millisecond of a candle.
-            now_ms = int(time.time() * 1000)
-
+            # A candle is closed only when its close_time is strictly
+            # earlier than Binance server time.
             data = data[
-                data["close_time"] < now_ms
+                data["close_time"] < server_time_ms
             ].copy()
 
             if data.empty:
