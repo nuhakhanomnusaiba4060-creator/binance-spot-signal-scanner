@@ -370,7 +370,7 @@ class TelegramBot:
         if t1_value is None:
             t1_value = getattr(risk, "take_profit", None)
 
-        t2_value = getattr(risk, "t2', None)
+        t2_value = getattr(risk, "t2", None)
 
         if t2_value is None:
             t2_value = getattr(
