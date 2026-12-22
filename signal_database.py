@@ -1,3 +1,4 @@
+
 """SQLite storage, signal cooldown and rolling seven-day performance tracking."""
 
 from __future__ import annotations
@@ -424,7 +425,7 @@ class SignalDatabase:
         self,
         since: datetime | None = None,
     ) -> dict[str, Any]:
-        """Return seven-day overall, timeframe and quality-bucket metrics."""
+        """Return seven-day metrics and individual signal records."""
 
         start = self._parse_timestamp(
             since or (
@@ -439,7 +440,7 @@ class SignalDatabase:
                 SELECT *
                 FROM signal_tracking
                 WHERE created_at >= ?
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, id ASC
                 """,
                 (start,),
             ).fetchall()
@@ -471,19 +472,25 @@ class SignalDatabase:
                 for row in items
             )
 
+            # Ambiguous records are not confirmed target hits.
+            confirmed = [
+                row for row in items
+                if row["status"] != "AMBIGUOUS"
+            ]
+
             t1_hits = sum(
                 bool(row["t1_hit"])
-                for row in items
+                for row in confirmed
             )
 
             t2_hits = sum(
                 bool(row["t2_hit"])
-                for row in items
+                for row in confirmed
             )
 
             t3_hits = sum(
                 bool(row["t3_hit"])
-                for row in items
+                for row in confirmed
             )
 
             resolved = total - active - ambiguous
@@ -519,16 +526,16 @@ class SignalDatabase:
                 "t3_hits": t3_hits,
                 "average_mfe_percent": average_mfe,
                 "t1_rate": (
-                    t1_hits / total * 100
-                    if total else 0.0
+                    t1_hits / resolved * 100
+                    if resolved else 0.0
                 ),
                 "t2_rate": (
-                    t2_hits / total * 100
-                    if total else 0.0
+                    t2_hits / resolved * 100
+                    if resolved else 0.0
                 ),
                 "t3_rate": (
-                    t3_hits / total * 100
-                    if total else 0.0
+                    t3_hits / resolved * 100
+                    if resolved else 0.0
                 ),
             }
 
@@ -574,6 +581,30 @@ class SignalDatabase:
 
         overall = summarize(records)
 
+        # Detailed records are used by the Telegram report.
+        # Ambiguous rows remain available for separate display.
+        details = [
+            {
+                "id": row["id"],
+                "symbol": row["symbol"],
+                "timeframe": row["timeframe"],
+                "entry_price": row["entry_price"],
+                "stop_loss": row["stop_loss"],
+                "t1": row["t1"],
+                "t2": row["t2"],
+                "t3": row["t3"],
+                "status": row["status"],
+                "t1_hit": bool(row["t1_hit"]),
+                "t2_hit": bool(row["t2_hit"]),
+                "t3_hit": bool(row["t3_hit"]),
+                "ranking_score": row["ranking_score"],
+                "entry_quality": row["entry_quality"],
+                "mfe_percent": row["mfe_percent"],
+                "signal_time": row["signal_time"],
+            }
+            for row in records
+        ]
+
         return {
             "overall": overall,
             "timeframes": timeframes,
@@ -585,6 +616,7 @@ class SignalDatabase:
                 key: summarize(value)
                 for key, value in quality_buckets.items()
             },
+            "records": details,
         }
 
     def get_last_daily_report_date(self) -> str | None:
