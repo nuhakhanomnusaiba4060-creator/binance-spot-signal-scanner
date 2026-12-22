@@ -14,6 +14,7 @@ import requests
 logger = logging.getLogger(__name__)
 
 MINIMUM_T1_RISK_REWARD_RATIO = 1.5
+TELEGRAM_MESSAGE_LIMIT = 3900
 
 
 class TelegramError(Exception):
@@ -103,6 +104,43 @@ class TelegramBot:
             return max(0, int(stats.get(key, 0)))
         except (TypeError, ValueError, OverflowError):
             return 0
+
+    @staticmethod
+    def _split_telegram_message(
+        message: str,
+        limit: int = TELEGRAM_MESSAGE_LIMIT,
+    ) -> list[str]:
+        """Split a report into Telegram-safe chunks without splitting lines."""
+
+        if not message:
+            return []
+
+        chunks: list[str] = []
+        current = ""
+
+        for line in message.splitlines():
+            if len(line) > limit:
+                line = line[:limit]
+
+            candidate = (
+                current + "\n" + line
+                if current
+                else line
+            )
+
+            if len(candidate) <= limit:
+                current = candidate
+                continue
+
+            if current:
+                chunks.append(current)
+
+            current = line
+
+        if current:
+            chunks.append(current)
+
+        return chunks
 
     @staticmethod
     def format_scan_report(
@@ -332,7 +370,7 @@ class TelegramBot:
         if t1_value is None:
             t1_value = getattr(risk, "take_profit", None)
 
-        t2_value = getattr(risk, "t2", None)
+        t2_value = getattr(risk, "t2', None)
 
         if t2_value is None:
             t2_value = getattr(
@@ -469,7 +507,7 @@ class TelegramBot:
     def format_tracker_report(
         summary: dict[str, Any],
     ) -> str:
-        """Format the seven-day rolling tracker summary."""
+        """Format seven-day metrics and symbol-level results."""
 
         if not isinstance(summary, dict):
             raise ValueError(
@@ -481,6 +519,11 @@ class TelegramBot:
         if not isinstance(overall, dict):
             overall = {}
 
+        records = summary.get("records", [])
+
+        if not isinstance(records, list):
+            records = []
+
         def count(
             data: dict[str, Any],
             key: str,
@@ -490,6 +533,31 @@ class TelegramBot:
         def percentage(value: Any) -> str:
             number = TelegramBot._safe_number(value)
             return f"{number:.2f}%"
+
+        def price(value: Any) -> str:
+            number = TelegramBot._safe_number(
+                value,
+                default=float("nan"),
+            )
+
+            if not math.isfinite(number):
+                return "N/A"
+
+            return f"{number:.8g}"
+
+        def target_names(row: dict[str, Any]) -> str:
+            targets = []
+
+            if row.get("t1_hit"):
+                targets.append("T1")
+
+            if row.get("t2_hit"):
+                targets.append("T2")
+
+            if row.get("t3_hit"):
+                targets.append("T3")
+
+            return ", ".join(targets) if targets else "Target তথ্য নেই"
 
         total = count(overall, "total")
         active = count(overall, "active")
@@ -533,6 +601,130 @@ class TelegramBot:
             "━━━━━━━━━━━━━━━━━━",
             f"গড় MFE: <b>{average_mfe}</b>",
         ]
+
+        # Only confirmed target hits are listed.
+        confirmed = [
+            row for row in records
+            if isinstance(row, dict)
+            and str(row.get("status", "")).upper() != "AMBIGUOUS"
+        ]
+
+        def append_symbol_section(
+            title: str,
+            selected: list[dict[str, Any]],
+            detail: str,
+        ) -> None:
+            lines.extend([
+                "━━━━━━━━━━━━━━━━━━",
+                f"<b>{title} ({len(selected)})</b>",
+            ])
+
+            if not selected:
+                lines.append("কোনো কয়েন নেই।")
+                return
+
+            for row in selected:
+                symbol = escape(
+                    str(row.get("symbol", "UNKNOWN"))[:40]
+                )
+                timeframe = escape(
+                    str(row.get("timeframe", "N/A"))[:10]
+                )
+
+                lines.append(
+                    f"• <b>{symbol}</b> ({timeframe}) — {detail(row)}"
+                )
+
+        append_symbol_section(
+            "🎯 T1 Hit কয়েন",
+            [
+                row for row in confirmed
+                if row.get("t1_hit")
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"T1 {price(row.get('t1'))}"
+            ),
+        )
+
+        append_symbol_section(
+            "🎯 T2 Hit কয়েন",
+            [
+                row for row in confirmed
+                if row.get("t2_hit")
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"T2 {price(row.get('t2'))}"
+            ),
+        )
+
+        append_symbol_section(
+            "🏆 T3 Hit কয়েন",
+            [
+                row for row in confirmed
+                if row.get("t3_hit")
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"T3 {price(row.get('t3'))}"
+            ),
+        )
+
+        append_symbol_section(
+            "🔴 সরাসরি SL Hit কয়েন",
+            [
+                row for row in records
+                if isinstance(row, dict)
+                and str(row.get("status", "")).upper() == "STOP_LOSS"
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"SL {price(row.get('stop_loss'))}"
+            ),
+        )
+
+        append_symbol_section(
+            "⚠️ Target-এর পর SL Hit কয়েন",
+            [
+                row for row in records
+                if isinstance(row, dict)
+                and str(row.get("status", "")).upper()
+                == "STOP_LOSS_AFTER_TARGET"
+            ],
+            lambda row: (
+                f"আগে পূরণ: {escape(target_names(row))} | "
+                f"SL {price(row.get('stop_loss'))}"
+            ),
+        )
+
+        append_symbol_section(
+            "⏳ চলমান BUY সংকেত",
+            [
+                row for row in records
+                if isinstance(row, dict)
+                and str(row.get("status", "")).upper() == "ACTIVE"
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"SL {price(row.get('stop_loss'))} | "
+                f"পূরণ: {escape(target_names(row))}"
+            ),
+        )
+
+        append_symbol_section(
+            "❔ Ambiguous সংকেত",
+            [
+                row for row in records
+                if isinstance(row, dict)
+                and str(row.get("status", "")).upper() == "AMBIGUOUS"
+            ],
+            lambda row: (
+                f"Entry {price(row.get('entry_price'))} | "
+                f"SL {price(row.get('stop_loss'))} | "
+                "SL ও Target একই Candle-এ স্পর্শ"
+            ),
+        )
 
         def append_breakdown(
             title: str,
@@ -585,7 +777,10 @@ class TelegramBot:
             "━━━━━━━━━━━━━━━━━━",
             "<i>শুধু সম্পূর্ণ বন্ধ হওয়া candle দিয়ে ফলাফল মূল্যায়ন করা হয়।</i>",
             "<i>একই candle-এ SL ও Target স্পর্শ করলে Ambiguous হিসেবে গণ্য হয়।</i>",
+            "<i>Ambiguous সংকেত নিশ্চিত Target Hit হিসেবে গণনা করা হয় না।</i>",
             "<i>Active সংকেতকে Win বা Loss হিসেবে গণনা করা হয় না।</i>",
+            "<i>Target Hit Rate সম্পন্ন ও Ambiguous নয় এমন সংকেতের ভিত্তিতে হিসাব করা হয়।</i>",
+            "<i>একটি কয়েন একাধিক Target পূরণ করলে একাধিক Target তালিকায় দেখা যাবে।</i>",
             "<i>এটি অতীতের signal performance; ভবিষ্যৎ লাভের নিশ্চয়তা নয়।</i>",
         ])
 
@@ -595,14 +790,33 @@ class TelegramBot:
         self,
         summary: dict[str, Any],
     ) -> bool:
-        """Send seven-day rolling tracker report to Telegram."""
+        """Send seven-day rolling tracker report in Telegram-safe chunks."""
 
         if not isinstance(summary, dict):
             raise ValueError("Tracker summary must be a dictionary.")
 
         report = self.format_tracker_report(summary)
+        chunks = self._split_telegram_message(report)
 
-        return self.send_message(report)
+        if not chunks:
+            return False
+
+        sent_any = False
+
+        for index, chunk in enumerate(chunks, start=1):
+            if len(chunks) > 1:
+                chunk = (
+                    f"<b>৭ দিনের Tracker Report "
+                    f"({index}/{len(chunks)})</b>\n"
+                    + chunk
+                )
+
+            if not self.send_message(chunk):
+                return False
+
+            sent_any = True
+
+        return sent_any
 
     def close(self) -> None:
         self.session.close()
