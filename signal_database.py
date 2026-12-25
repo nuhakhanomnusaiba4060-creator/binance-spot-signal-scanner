@@ -1,6 +1,6 @@
 """SQLite storage, signal cooldown and rolling seven-day performance tracking."""
 
-from future import annotations
+from __future__ import annotations
 
 import math
 import sqlite3
@@ -8,688 +8,604 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+
 TRACKER_RETENTION_DAYS = 7
 
 COMPLETED_STATUSES = {
-"STOP_LOSS",
-"STOP_LOSS_AFTER_TARGET",
-"T3_HIT",
+    "STOP_LOSS",
+    "STOP_LOSS_AFTER_TARGET",
+    "T3_HIT",
 }
 
+
 class SignalDatabase:
-"""Store delivered signals and track their closed-candle performance."""
+    """Store delivered signals and track their closed-candle performance."""
 
-def __init__(
-    self,
-    database_path: str = "signals.db",
-    cooldown_hours: int = 24,
-) -> None:
-    if cooldown_hours <= 0:
-        raise ValueError("cooldown_hours must be greater than zero")
+    def __init__(
+        self,
+        database_path: str = "storage/signals.db",
+        cooldown_hours: int = 24,
+    ) -> None:
+        self.database_path = database_path
+        self.cooldown_hours = max(0, int(cooldown_hours))
 
-    self.database_path = str(database_path)
-    self.cooldown = timedelta(hours=cooldown_hours)
-
-    if self.database_path != ":memory:":
         Path(self.database_path).parent.mkdir(
             parents=True,
             exist_ok=True,
         )
 
-    self._initialize()
+        self._initialize()
 
-def _connect(self) -> sqlite3.Connection:
-    connection = sqlite3.connect(
-        self.database_path,
-        timeout=15,
-    )
-    connection.row_factory = sqlite3.Row
-    return connection
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self.database_path,
+            timeout=30,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
 
-def _initialize(self) -> None:
-    with self._connect() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS signals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                side TEXT NOT NULL,
-                entry_price REAL NOT NULL,
-                stop_loss REAL NOT NULL,
-                take_profit REAL NOT NULL,
-                atr REAL NOT NULL,
-                signal_time TEXT NOT NULL,
-                created_at TEXT NOT NULL
+    def _initialize(self) -> None:
+        with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    take_profit REAL NOT NULL,
+                    atr REAL,
+                    signal_time TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
 
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_signals_symbol_timeframe
-            ON signals (symbol, timeframe, signal_time)
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS signal_tracking (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                signal_id INTEGER NOT NULL UNIQUE,
-                symbol TEXT NOT NULL,
-                timeframe TEXT NOT NULL,
-                entry_price REAL NOT NULL,
-                stop_loss REAL NOT NULL,
-                t1 REAL NOT NULL,
-                t2 REAL NOT NULL,
-                t3 REAL NOT NULL,
-                ranking_score REAL NOT NULL DEFAULT 0,
-                entry_quality REAL NOT NULL DEFAULT 0,
-                relative_volume REAL NOT NULL DEFAULT 0,
-                setup_type TEXT NOT NULL DEFAULT 'UNKNOWN',
-                signal_time TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'ACTIVE',
-                t1_hit INTEGER NOT NULL DEFAULT 0,
-                t2_hit INTEGER NOT NULL DEFAULT 0,
-                t3_hit INTEGER NOT NULL DEFAULT 0,
-                mfe_percent REAL NOT NULL DEFAULT 0,
-                max_high REAL NOT NULL,
-                last_candle_time TEXT,
-                false_breakout INTEGER,
-                updated_at TEXT NOT NULL
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signal_tracking (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_id INTEGER NOT NULL UNIQUE,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    t1 REAL NOT NULL,
+                    t2 REAL NOT NULL,
+                    t3 REAL NOT NULL,
+                    ranking_score REAL,
+                    entry_quality REAL,
+                    relative_volume REAL,
+                    setup_type TEXT,
+                    signal_time TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    t1_hit INTEGER NOT NULL DEFAULT 0,
+                    t2_hit INTEGER NOT NULL DEFAULT 0,
+                    t3_hit INTEGER NOT NULL DEFAULT 0,
+                    mfe_percent REAL NOT NULL DEFAULT 0,
+                    max_high REAL,
+                    last_candle_time TEXT,
+                    false_breakout INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(signal_id) REFERENCES signals(id)
+                )
+                """
             )
-            """
-        )
 
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tracking_active
-            ON signal_tracking (status, symbol, timeframe)
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tracking_created
-            ON signal_tracking (created_at)
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tracker_settings (
-                setting_key TEXT PRIMARY KEY,
-                setting_value TEXT NOT NULL
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tracker_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    setting_value TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
 
-@staticmethod
-def _parse_timestamp(value: str | datetime) -> datetime:
-    if isinstance(value, datetime):
-        result = value
-    else:
-        result = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
-        )
-
-    if result.tzinfo is None:
-        result = result.replace(tzinfo=timezone.utc)
-
-    return result.astimezone(timezone.utc)
-
-@staticmethod
-def _finite_positive(value: Any, name: str) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{name} must be numeric") from exc
-
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError(f"{name} must be positive and finite")
-
-    return number
-
-def is_in_cooldown(
-    self,
-    symbol: str,
-    timeframe: str,
-    now: datetime | None = None,
-) -> bool:
-    """Return True if this symbol/timeframe is still in cooldown."""
-
-    current_time = self._parse_timestamp(
-        now or datetime.now(timezone.utc)
-    )
-
-    with self._connect() as connection:
-        row = connection.execute(
-            """
-            SELECT signal_time
-            FROM signals
-            WHERE symbol = ? AND timeframe = ?
-            ORDER BY signal_time DESC, id DESC
-            LIMIT 1
-            """,
-            (symbol.upper(), timeframe),
-        ).fetchone()
-
-    if row is None:
-        return False
-
-    last_signal_time = self._parse_timestamp(row["signal_time"])
-
-    return current_time < last_signal_time + self.cooldown
-
-def save_signal(self, signal: Any) -> int:
-    """Save a delivered signal and its tracker record atomically."""
-
-    symbol = str(signal.symbol).upper()
-    timeframe = str(signal.timeframe)
-    side = str(signal.side).upper()
-
-    entry = self._finite_positive(
-        signal.entry_price,
-        "entry_price",
-    )
-    stop = self._finite_positive(
-        signal.stop_loss,
-        "stop_loss",
-    )
-    t1 = self._finite_positive(
-        signal.take_profit,
-        "take_profit",
-    )
-    atr = self._finite_positive(
-        signal.atr,
-        "atr",
-    )
-
-    t2 = self._finite_positive(
-        getattr(signal, "t2", t1),
-        "t2",
-    )
-    t3 = self._finite_positive(
-        getattr(signal, "t3", t2),
-        "t3",
-    )
-
-    if side not in {"BUY", "SELL"}:
-        raise ValueError("Signal side must be BUY or SELL")
-
-    if side == "BUY" and not stop < entry < t1 <= t2 <= t3:
-        raise ValueError("Invalid BUY signal risk levels")
-
-    signal_time = self._parse_timestamp(signal.timestamp)
-    created_at = datetime.now(timezone.utc)
-
-    ranking_score = float(getattr(signal, "score", 0.0))
-    entry_quality = float(
-        getattr(signal, "entry_quality_score", 0.0)
-    )
-    relative_volume = float(
-        getattr(signal, "relative_volume", 0.0)
-    )
-    setup_type = str(
-        getattr(signal, "setup_type", "UNKNOWN")
-    )
-
-    metrics = (
-        ranking_score,
-        entry_quality,
-        relative_volume,
-    )
-
-    if not all(math.isfinite(value) for value in metrics):
-        raise ValueError("Signal tracking metrics must be finite")
-
-    with self._connect() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO signals (
-                symbol,
-                timeframe,
-                side,
-                entry_price,
-                stop_loss,
-                take_profit,
-                atr,
-                signal_time,
-                created_at
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_signals_symbol_timeframe
+                ON signals(symbol, timeframe, created_at)
+                """
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                symbol,
-                timeframe,
-                side,
-                entry,
-                stop,
-                t1,
-                atr,
-                signal_time.isoformat(),
-                created_at.isoformat(),
-            ),
-        )
 
-        signal_id = int(cursor.lastrowid)
-
-        connection.execute(
-            """
-            INSERT INTO signal_tracking (
-                signal_id,
-                symbol,
-                timeframe,
-                entry_price,
-                stop_loss,
-                t1,
-                t2,
-                t3,
-                ranking_score,
-                entry_quality,
-                relative_volume,
-                setup_type,
-                signal_time,
-                created_at,
-                max_high,
-                updated_at
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tracking_status_created
+                ON signal_tracking(status, created_at)
+                """
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                signal_id,
-                symbol,
-                timeframe,
-                entry,
-                stop,
-                t1,
-                t2,
-                t3,
-                ranking_score,
-                entry_quality,
-                relative_volume,
-                setup_type,
-                signal_time.isoformat(),
-                created_at.isoformat(),
-                entry,
-                created_at.isoformat(),
-            ),
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime:
+        if isinstance(value, datetime):
+            result = value
+        else:
+            text_value = str(value or "").strip()
+
+            if not text_value:
+                result = datetime.now(timezone.utc)
+            else:
+                try:
+                    result = datetime.fromisoformat(
+                        text_value.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    result = datetime.now(timezone.utc)
+
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
+
+        return result.astimezone(timezone.utc)
+
+    @staticmethod
+    def _finite_positive(value: Any, field_name: str) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid {field_name}") from None
+
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError(f"Invalid {field_name}")
+
+        return number
+
+    def is_in_cooldown(
+        self,
+        symbol: str,
+        timeframe: str,
+    ) -> bool:
+        if self.cooldown_hours <= 0:
+            return False
+
+        cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(hours=self.cooldown_hours)
+        ).isoformat()
+
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id
+                FROM signals
+                WHERE symbol = ?
+                  AND timeframe = ?
+                  AND side = 'BUY'
+                  AND created_at >= ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (symbol.upper(), timeframe.lower(), cutoff),
+            ).fetchone()
+
+        return row is not None
+
+    def save_signal(self, signal: Any) -> int:
+        symbol = str(signal.symbol).upper()
+        timeframe = str(signal.timeframe).lower()
+        side = str(getattr(signal, "side", "BUY")).upper()
+
+        entry = self._finite_positive(
+            signal.entry_price,
+            "entry_price",
         )
+        stop_loss = self._finite_positive(
+            signal.stop_loss,
+            "stop_loss",
+        )
+        take_profit = self._finite_positive(
+            signal.take_profit,
+            "take_profit",
+        )
+
+        t1 = self._finite_positive(
+            getattr(signal, "t1", take_profit),
+            "t1",
+        )
+        t2 = self._finite_positive(
+            getattr(signal, "t2", t1),
+            "t2",
+        )
+        t3 = self._finite_positive(
+            getattr(signal, "t3", t2),
+            "t3",
+        )
+
+        atr_value = getattr(signal, "atr", None)
+        atr = None
+
+        if atr_value is not None:
+            try:
+                parsed_atr = float(atr_value)
+                if math.isfinite(parsed_atr) and parsed_atr > 0:
+                    atr = parsed_atr
+            except (TypeError, ValueError):
+                atr = None
+
+        signal_time = self._parse_timestamp(
+            getattr(signal, "timestamp", None)
+        ).isoformat()
+
+        now = datetime.now(timezone.utc).isoformat()
+
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO signals (
+                    symbol,
+                    timeframe,
+                    side,
+                    entry_price,
+                    stop_loss,
+                    take_profit,
+                    atr,
+                    signal_time,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    symbol,
+                    timeframe,
+                    side,
+                    entry,
+                    stop_loss,
+                    take_profit,
+                    atr,
+                    signal_time,
+                    now,
+                ),
+            )
+
+            signal_id = int(cursor.lastrowid)
+
+            connection.execute(
+                """
+                INSERT INTO signal_tracking (
+                    signal_id,
+                    symbol,
+                    timeframe,
+                    entry_price,
+                    stop_loss,
+                    t1,
+                    t2,
+                    t3,
+                    ranking_score,
+                    entry_quality,
+                    relative_volume,
+                    setup_type,
+                    signal_time,
+                    created_at,
+                    status,
+                    max_high,
+                    last_candle_time,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        'ACTIVE', ?, ?, ?)
+                """,
+                (
+                    signal_id,
+                    symbol,
+                    timeframe,
+                    entry,
+                    stop_loss,
+                    t1,
+                    t2,
+                    t3,
+                    getattr(signal, "score", None),
+                    getattr(signal, "entry_quality_score", None),
+                    getattr(signal, "relative_volume", None),
+                    getattr(signal, "setup_type", None),
+                    signal_time,
+                    now,
+                    entry,
+                    signal_time,
+                    now,
+                ),
+            )
 
         return signal_id
 
-def get_active_tracking(self) -> list[dict[str, Any]]:
-    """Return active tracker records, oldest first."""
+    def get_active_tracking(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM signal_tracking
+                WHERE status = 'ACTIVE'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
 
-    with self._connect() as connection:
-        rows = connection.execute(
-            """
-            SELECT *
-            FROM signal_tracking
-            WHERE status = 'ACTIVE'
-            ORDER BY signal_time ASC, id ASC
-            """
-        ).fetchall()
+        return [dict(row) for row in rows]
 
-    return [dict(row) for row in rows]
+    def update_tracking(
+        self,
+        *,
+        tracking_id: int,
+        status: str,
+        t1_hit: bool,
+        t2_hit: bool,
+        t3_hit: bool,
+        mfe_percent: float,
+        max_high: float,
+        last_candle_time: str,
+    ) -> bool:
+        allowed_statuses = {
+            "ACTIVE",
+            "AMBIGUOUS",
+            "STOP_LOSS",
+            "STOP_LOSS_AFTER_TARGET",
+            "T3_HIT",
+        }
 
-def update_tracking(
-    self,
-    tracking_id: int,
-    *,
-    status: str,
-    t1_hit: bool,
-    t2_hit: bool,
-    t3_hit: bool,
-    mfe_percent: float,
-    max_high: float,
-    last_candle_time: str,
-) -> None:
-    """Update one tracker after processing a fully closed candle."""
+        status = str(status).upper()
 
-    allowed_statuses = {
-        "ACTIVE",
-        "STOP_LOSS",
-        "STOP_LOSS_AFTER_TARGET",
-        "T3_HIT",
-        "AMBIGUOUS",
-    }
+        if status not in allowed_statuses:
+            raise ValueError(f"Invalid tracking status: {status}")
 
-    if status not in allowed_statuses:
-        raise ValueError("Invalid tracker status")
+        try:
+            mfe = float(mfe_percent)
+            high = float(max_high)
+        except (TypeError, ValueError):
+            return False
 
-    values = (mfe_percent, max_high)
+        if not math.isfinite(mfe) or not math.isfinite(high):
+            return False
 
-    if not all(math.isfinite(float(value)) for value in values):
-        raise ValueError("Tracker update contains invalid numbers")
+        now = datetime.now(timezone.utc).isoformat()
 
-    now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE signal_tracking
+                SET status = ?,
+                    t1_hit = ?,
+                    t2_hit = ?,
+                    t3_hit = ?,
+                    mfe_percent = ?,
+                    max_high = ?,
+                    last_candle_time = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    int(bool(t1_hit)),
+                    int(bool(t2_hit)),
+                    int(bool(t3_hit)),
+                    mfe,
+                    high,
+                    str(last_candle_time),
+                    now,
+                    int(tracking_id),
+                ),
+            )
 
-    with self._connect() as connection:
-        connection.execute(
-            """
-            UPDATE signal_tracking
-            SET status = ?,
-                t1_hit = ?,
-                t2_hit = ?,
-                t3_hit = ?,
-                mfe_percent = ?,
-                max_high = ?,
-                last_candle_time = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                status,
-                int(bool(t1_hit)),
-                int(bool(t2_hit)),
-                int(bool(t3_hit)),
-                float(mfe_percent),
-                float(max_high),
-                last_candle_time,
-                now,
-                int(tracking_id),
-            ),
-        )
+        return cursor.rowcount > 0
 
-def purge_old_tracking(
-    self,
-    now: datetime | None = None,
-) -> int:
-    """
-    Delete old completed/ambiguous tracker records.
-    Never delete ACTIVE records because they still need tracking.
-    """
-
-    current = self._parse_timestamp(
-        now or datetime.now(timezone.utc)
-    )
-
-    cutoff = (
-        current - timedelta(days=TRACKER_RETENTION_DAYS)
-    ).isoformat()
-
-    with self._connect() as connection:
-        cursor = connection.execute(
-            """
-            DELETE FROM signal_tracking
-            WHERE created_at < ?
-              AND status != 'ACTIVE'
-            """,
-            (cutoff,),
-        )
-
-        return max(0, int(cursor.rowcount))
-
-def get_tracker_summary(
-    self,
-    since: datetime | None = None,
-) -> dict[str, Any]:
-    """Return seven-day metrics and individual signal records."""
-
-    start = self._parse_timestamp(
-        since or (
+    def purge_old_tracking(self) -> int:
+        cutoff = (
             datetime.now(timezone.utc)
             - timedelta(days=TRACKER_RETENTION_DAYS)
-        )
-    ).isoformat()
+        ).isoformat()
 
-    with self._connect() as connection:
-        rows = connection.execute(
-            """
-            SELECT *
-            FROM signal_tracking
-            WHERE created_at >= ?
-               OR status = 'ACTIVE'
-            ORDER BY created_at ASC, id ASC
-            """,
-            (start,),
-        ).fetchall()
-
-    records = [dict(row) for row in rows]
-
-    def summarize(
-        items: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        total = len(items)
-
-        active_rows = [
-            row for row in items
-            if row["status"] == "ACTIVE"
-        ]
-
-        ambiguous_rows = [
-            row for row in items
-            if row["status"] == "AMBIGUOUS"
-        ]
-
-        completed_rows = [
-            row for row in items
-            if row["status"] in COMPLETED_STATUSES
-        ]
-
-        completed = len(completed_rows)
-        active = len(active_rows)
-        ambiguous = len(ambiguous_rows)
-
-        stop_loss = sum(
-            row["status"] == "STOP_LOSS"
-            for row in completed_rows
-        )
-
-        stop_loss_after_target = sum(
-            row["status"] == "STOP_LOSS_AFTER_TARGET"
-            for row in completed_rows
-        )
-
-        # Completed target hits only.
-        t1_hits = sum(
-            bool(row["t1_hit"])
-            for row in completed_rows
-        )
-
-        t2_hits = sum(
-            bool(row["t2_hit"])
-            for row in completed_rows
-        )
-
-        t3_hits = sum(
-            bool(row["t3_hit"])
-            for row in completed_rows
-        )
-
-        # Active target progress is reported separately.
-        active_t1_hits = sum(
-            bool(row["t1_hit"])
-            for row in active_rows
-        )
-
-        active_t2_hits = sum(
-            bool(row["t2_hit"])
-            for row in active_rows
-        )
-
-        active_t3_hits = sum(
-            bool(row["t3_hit"])
-            for row in active_rows
-        )
-
-        mfe_values = []
-
-        for row in completed_rows:
-            try:
-                value = float(row["mfe_percent"])
-
-                if math.isfinite(value):
-                    mfe_values.append(value)
-
-            except (TypeError, ValueError, OverflowError):
-                continue
-
-        average_mfe = (
-            sum(mfe_values) / len(mfe_values)
-            if mfe_values
-            else 0.0
-        )
-
-        return {
-            "total": total,
-            "active": active,
-            "completed": completed,
-            "resolved": completed,
-            "ambiguous": ambiguous,
-            "stop_loss": stop_loss,
-            "stop_loss_after_target": stop_loss_after_target,
-            "t1_hits": t1_hits,
-            "t2_hits": t2_hits,
-            "t3_hits": t3_hits,
-            "active_t1_hits": active_t1_hits,
-            "active_t2_hits": active_t2_hits,
-            "active_t3_hits": active_t3_hits,
-            "average_mfe_percent": average_mfe,
-            "t1_rate": (
-                t1_hits / completed * 100
-                if completed else 0.0
-            ),
-            "t2_rate": (
-                t2_hits / completed * 100
-                if completed else 0.0
-            ),
-            "t3_rate": (
-                t3_hits / completed * 100
-                if completed else 0.0
-            ),
-        }
-
-    timeframes = {}
-
-    for timeframe in ("5m", "15m", "1h"):
-        timeframes[timeframe] = summarize(
-            [
-                row for row in records
-                if row["timeframe"] == timeframe
-            ]
-        )
-
-    score_buckets = {
-        "7.00-7.49": [],
-        "7.50-7.99": [],
-        "8.00+": [],
-    }
-
-    quality_buckets = {
-        "6.50-6.99": [],
-        "7.00-7.99": [],
-        "8.00+": [],
-    }
-
-    for row in records:
-        score = float(row["ranking_score"])
-        quality = float(row["entry_quality"])
-
-        if score < 7.5:
-            score_buckets["7.00-7.49"].append(row)
-        elif score < 8.0:
-            score_buckets["7.50-7.99"].append(row)
-        else:
-            score_buckets["8.00+"].append(row)
-
-        if quality < 7.0:
-            quality_buckets["6.50-6.99"].append(row)
-        elif quality < 8.0:
-            quality_buckets["7.00-7.99"].append(row)
-        else:
-            quality_buckets["8.00+"].append(row)
-
-    overall = summarize(records)
-
-    details = [
-        {
-            "id": row["id"],
-            "symbol": row["symbol"],
-            "timeframe": row["timeframe"],
-            "entry_price": row["entry_price"],
-            "stop_loss": row["stop_loss"],
-            "t1": row["t1"],
-            "t2": row["t2"],
-            "t3": row["t3"],
-            "status": row["status"],
-            "t1_hit": bool(row["t1_hit"]),
-            "t2_hit": bool(row["t2_hit"]),
-            "t3_hit": bool(row["t3_hit"]),
-            "ranking_score": row["ranking_score"],
-            "entry_quality": row["entry_quality"],
-            "mfe_percent": row["mfe_percent"],
-            "signal_time": row["signal_time"],
-        }
-        for row in records
-    ]
-
-    return {
-        "overall": overall,
-        "timeframes": timeframes,
-        "score_buckets": {
-            key: summarize(value)
-            for key, value in score_buckets.items()
-        },
-        "quality_buckets": {
-            key: summarize(value)
-            for key, value in quality_buckets.items()
-        },
-        "records": details,
-    }
-
-def get_last_daily_report_date(self) -> str | None:
-    with self._connect() as connection:
-        row = connection.execute(
-            """
-            SELECT setting_value
-            FROM tracker_settings
-            WHERE setting_key = 'last_daily_report_date'
-            """
-        ).fetchone()
-
-    return str(row["setting_value"]) if row else None
-
-def set_last_daily_report_date(self, report_date: str) -> None:
-    with self._connect() as connection:
-        connection.execute(
-            """
-            INSERT INTO tracker_settings (
-                setting_key,
-                setting_value
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM signal_tracking
+                WHERE created_at < ?
+                  AND status != 'ACTIVE'
+                """,
+                (cutoff,),
             )
-            VALUES ('last_daily_report_date', ?)
-            ON CONFLICT(setting_key)
-            DO UPDATE SET setting_value = excluded.setting_value
-            """,
-            (str(report_date),),
-        )
 
-def get_recent_signals(
-    self,
-    limit: int = 100,
-) -> list[dict[str, Any]]:
-    """Return the most recent saved signals."""
+            deleted = cursor.rowcount
 
-    if limit <= 0:
-        raise ValueError("limit must be greater than zero")
+            connection.execute(
+                """
+                DELETE FROM signals
+                WHERE created_at < ?
+                  AND id NOT IN (
+                      SELECT signal_id FROM signal_tracking
+                  )
+                """,
+                (cutoff,),
+            )
 
-    with self._connect() as connection:
-        rows = connection.execute(
-            """
-            SELECT *
-            FROM signals
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        return deleted
 
-    return [dict(row) for row in rows]
+    def get_tracker_summary(self) -> dict[str, Any]:
+        cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(days=TRACKER_RETENTION_DAYS)
+        ).isoformat()
 
-def close(self) -> None:
-    """No persistent connection is held."""
-    return None
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM signal_tracking
+                WHERE created_at >= ?
+                   OR status = 'ACTIVE'
+                ORDER BY created_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        records = [dict(row) for row in rows]
+
+        summary: dict[str, Any] = {
+            "total": len(records),
+            "active": 0,
+            "completed": 0,
+            "ambiguous": 0,
+            "t1_hits": 0,
+            "t2_hits": 0,
+            "t3_hits": 0,
+            "stop_loss": 0,
+            "stop_loss_after_target": 0,
+            "active_t1_hits": 0,
+            "active_t2_hits": 0,
+            "active_t3_hits": 0,
+            "timeframes": {},
+            "score_buckets": {},
+            "quality_buckets": {},
+            "records": records,
+        }
+
+        for record in records:
+            status = str(record.get("status", "ACTIVE")).upper()
+            timeframe = str(record.get("timeframe", "unknown"))
+
+            tf = summary["timeframes"].setdefault(
+                timeframe,
+                {
+                    "total": 0,
+                    "active": 0,
+                    "completed": 0,
+                    "ambiguous": 0,
+                    "t1_hits": 0,
+                    "t2_hits": 0,
+                    "t3_hits": 0,
+                    "stop_loss": 0,
+                    "stop_loss_after_target": 0,
+                },
+            )
+
+            summary["total"] += 0
+            tf["total"] += 1
+
+            if status == "ACTIVE":
+                summary["active"] += 1
+                tf["active"] += 1
+
+                for level in (1, 2, 3):
+                    if record.get(f"t{level}_hit"):
+                        summary[f"active_t{level}_hits"] += 1
+
+            elif status == "AMBIGUOUS":
+                summary["ambiguous"] += 1
+                tf["ambiguous"] += 1
+
+            else:
+                summary["completed"] += 1
+                tf["completed"] += 1
+
+                for level in (1, 2, 3):
+                    if record.get(f"t{level}_hit"):
+                        summary[f"t{level}_hits"] += 1
+                        tf[f"t{level}_hits"] += 1
+
+                if status == "STOP_LOSS":
+                    summary["stop_loss"] += 1
+                    tf["stop_loss"] += 1
+
+                elif status == "STOP_LOSS_AFTER_TARGET":
+                    summary["stop_loss_after_target"] += 1
+                    tf["stop_loss_after_target"] += 1
+
+            score = record.get("ranking_score")
+            quality = record.get("entry_quality")
+
+            if score is not None:
+                try:
+                    score_value = float(score)
+                    score_key = (
+                        "7.0-7.9" if score_value < 8
+                        else "8.0-8.9" if score_value < 9
+                        else "9.0+"
+                    )
+                    bucket = summary["score_buckets"].setdefault(
+                        score_key,
+                        {"total": 0, "active": 0, "completed": 0},
+                    )
+                    bucket["total"] += 1
+                    if status == "ACTIVE":
+                        bucket["active"] += 1
+                    elif status in COMPLETED_STATUSES:
+                        bucket["completed"] += 1
+                except (TypeError, ValueError):
+                    pass
+
+            if quality is not None:
+                try:
+                    quality_value = float(quality)
+                    quality_key = (
+                        "6.5-6.9" if quality_value < 7
+                        else "7.0-7.9" if quality_value < 8
+                        else "8.0+"
+                    )
+                    bucket = summary["quality_buckets"].setdefault(
+                        quality_key,
+                        {"total": 0, "active": 0, "completed": 0},
+                    )
+                    bucket["total"] += 1
+                    if status == "ACTIVE":
+                        bucket["active"] += 1
+                    elif status in COMPLETED_STATUSES:
+                        bucket["completed"] += 1
+                except (TypeError, ValueError):
+                    pass
+
+        summary["t1_hits"] += summary["active_t1_hits"]
+        summary["t2_hits"] += summary["active_t2_hits"]
+        summary["t3_hits"] += summary["active_t3_hits"]
+
+        return summary
+
+    def get_last_daily_report_date(self) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT setting_value
+                FROM tracker_settings
+                WHERE setting_key = 'last_daily_report_date'
+                """
+            ).fetchone()
+
+        return row["setting_value"] if row else None
+
+    def set_last_daily_report_date(self, report_date: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO tracker_settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES ('last_daily_report_date', ?)
+                ON CONFLICT(setting_key)
+                DO UPDATE SET setting_value = excluded.setting_value
+                """,
+                (str(report_date),),
+            )
+
+    def get_recent_signals(
+        self,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 1000))
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM signals
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    def close(self) -> None:
+        """Connections are opened and closed per operation."""
+        return None
