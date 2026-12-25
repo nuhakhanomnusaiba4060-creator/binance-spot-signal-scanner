@@ -1,3 +1,4 @@
+
 """Bengali Telegram notification service for BUY-only Binance Spot signals."""
 
 from __future__ import annotations
@@ -53,6 +54,11 @@ class TelegramBot:
 
         if not message or not message.strip():
             raise ValueError("Telegram message cannot be empty")
+
+        if len(message) > TELEGRAM_MESSAGE_LIMIT:
+            raise TelegramError(
+                f"Telegram message exceeds {TELEGRAM_MESSAGE_LIMIT} characters."
+            )
 
         url = f"{self.API_BASE_URL}/bot{self.bot_token}/sendMessage"
 
@@ -114,7 +120,13 @@ class TelegramBot:
         message: str,
         limit: int = TELEGRAM_MESSAGE_LIMIT,
     ) -> list[str]:
-        """Split a report into chunks without splitting normal lines."""
+        """
+        Split long HTML messages safely.
+
+        Normal lines remain together where possible.
+        Oversized lines are split into smaller pieces.
+        The function never returns a chunk above the limit.
+        """
 
         if not message:
             return []
@@ -125,26 +137,82 @@ class TelegramBot:
         chunks: list[str] = []
         current = ""
 
-        for line in message.splitlines():
-            if len(line) > limit:
-                if current:
-                    chunks.append(current)
-                    current = ""
+        def flush() -> None:
+            nonlocal current
 
-                chunks.append(line)
-                continue
+            if current:
+                chunks.append(current)
+                current = ""
 
-            candidate = current + "\n" + line if current else line
+        def add_piece(piece: str) -> None:
+            nonlocal current
+
+            if not piece:
+                return
+
+            if len(piece) > limit:
+                raise ValueError(
+                    "Internal message splitting error."
+                )
+
+            if not current:
+                current = piece
+                return
+
+            candidate = current + "\n" + piece
 
             if len(candidate) <= limit:
                 current = candidate
             else:
-                if current:
-                    chunks.append(current)
-                current = line
+                flush()
+                current = piece
 
-        if current:
-            chunks.append(current)
+        for line in message.splitlines():
+            if len(line) <= limit:
+                add_piece(line)
+                continue
+
+            flush()
+
+            remaining = line
+
+            while len(remaining) > limit:
+                cut = limit
+
+                # Avoid splitting an HTML entity.
+                amp_position = remaining.rfind("&", 0, cut)
+                semicolon_position = remaining.rfind(";", 0, cut)
+
+                if (
+                    amp_position != -1
+                    and (
+                        semicolon_position == -1
+                        or amp_position > semicolon_position
+                    )
+                ):
+                    cut = amp_position
+
+                # Avoid cutting an HTML tag in the middle.
+                open_tag = remaining.rfind("<", 0, cut)
+                close_tag = remaining.rfind(">", 0, cut)
+
+                if open_tag > close_tag:
+                    cut = open_tag
+
+                if cut <= 0:
+                    cut = limit
+
+                add_piece(remaining[:cut])
+                remaining = remaining[cut:]
+
+            add_piece(remaining)
+
+        flush()
+
+        if any(len(chunk) > limit for chunk in chunks):
+            raise ValueError(
+                "Message splitting produced an oversized chunk."
+            )
 
         return chunks
 
@@ -176,12 +244,15 @@ class TelegramBot:
             f"<b>অবস্থা:</b> {heading}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>মোট কয়েন:</b> {count(stats, 'symbols')}\n"
+            f"<b>Top 100:</b> {count(stats, 'top100')}\n"
+            f"<b>Top 50:</b> {count(stats, 'top50')}\n"
             f"<b>যাচাই করা ট্রেডিং জোড়া:</b> {count(stats, 'pairs_checked')}\n"
             f"<b>যোগ্য BUY প্রার্থী:</b> {count(stats, 'candidates')}\n"
             f"<b>Watchlist কয়েন:</b> {count(stats, 'watchlist')}\n"
             f"<b>পাঠানো BUY সংকেত:</b> {count(stats, 'signals')}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>কুলডাউনে থাকা:</b> {count(stats, 'cooldown')}\n"
+            f"<b>কোনো Signal Filter পূরণ হয়নি:</b> {count(stats, 'no_signal')}\n"
             f"<b>ন্যূনতম স্কোরের নিচে:</b> {count(stats, 'below_score')}\n"
             f"<b>T1 R:R 1:1.5-এর নিচে:</b> {count(stats, 'below_risk_reward')}\n"
             f"<b>Entry Price অগ্রহণযোগ্য:</b> {count(stats, 'stale_entry')}\n"
@@ -195,7 +266,7 @@ class TelegramBot:
         if error_message:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"<b>সমস্যার বিবরণ:</b> "
+                "<b>সমস্যার বিবরণ:</b> "
                 f"{escape(str(error_message)[:500])}\n"
             )
 
@@ -340,7 +411,13 @@ class TelegramBot:
         if not message:
             return False
 
-        return self.send_message(message)
+        chunks = self._split_telegram_message(message)
+
+        for chunk in chunks:
+            if not self.send_message(chunk):
+                return False
+
+        return bool(chunks)
 
     @staticmethod
     def format_signal(
@@ -814,20 +891,33 @@ class TelegramBot:
             raise ValueError("Tracker summary must be a dictionary.")
 
         report = self.format_tracker_report(summary)
-        chunks = self._split_telegram_message(report)
+
+        # Reserve space for the heading added to every chunk.
+        heading_template = (
+            "<b>৭ দিনের Tracker Report (999/999)</b>\n"
+        )
+        available_length = (
+            TELEGRAM_MESSAGE_LIMIT - len(heading_template)
+        )
+
+        chunks = self._split_telegram_message(
+            report,
+            limit=available_length,
+        )
 
         if not chunks:
             return False
 
+        total_chunks = len(chunks)
         sent_any = False
 
         for index, chunk in enumerate(chunks, start=1):
-            if len(chunks) > 1:
-                chunk = (
+            if total_chunks > 1:
+                heading = (
                     f"<b>৭ দিনের Tracker Report "
-                    f"({index}/{len(chunks)})</b>\n"
-                    + chunk
+                    f"({index}/{total_chunks})</b>\n"
                 )
+                chunk = heading + chunk
 
             if len(chunk) > TELEGRAM_MESSAGE_LIMIT:
                 raise TelegramError(
