@@ -1,3 +1,4 @@
+
 """BUY signal detection with controlled-frequency, quality-first entry filters."""
 
 from __future__ import annotations
@@ -63,7 +64,13 @@ class SignalEngine:
     def __init__(self, rsi_threshold: float = 50.0) -> None:
         if not math.isfinite(rsi_threshold) or not 0 <= rsi_threshold <= 100:
             raise ValueError("RSI threshold must be between 0 and 100.")
+
         self.rsi_threshold = float(rsi_threshold)
+        self.last_rejection_reason = "not_checked"
+
+    def _reject(self, reason: str) -> None:
+        """Save the reason why the latest BUY evaluation was rejected."""
+        self.last_rejection_reason = reason
 
     @staticmethod
     def _clamp(value: float) -> float:
@@ -338,19 +345,25 @@ class SignalEngine:
         higher_timeframe_data: pd.DataFrame | None = None,
         current_price: float | None = None,
     ) -> TradingSignal | None:
+        self.last_rejection_reason = "not_checked"
+
         symbol = str(symbol).upper().strip()
         timeframe = str(timeframe).strip()
 
         if not symbol.endswith("USDT"):
+            self._reject("invalid_symbol")
             return None
 
         if timeframe not in self.VALID_TIMEFRAMES:
+            self._reject("invalid_timeframe")
             return None
 
         if not isinstance(data, pd.DataFrame) or len(data) < 2:
+            self._reject("insufficient_data")
             return None
 
         if not self.REQUIRED_COLUMNS.issubset(data.columns):
+            self._reject("missing_columns")
             return None
 
         try:
@@ -366,6 +379,7 @@ class SignalEngine:
                 math.isfinite(v)
                 for v in (fast, slow, close, rsi, atr)
             ):
+                self._reject("invalid_market_data")
                 return None
 
             if (
@@ -374,46 +388,58 @@ class SignalEngine:
                 or slow <= 0
                 or atr <= 0
                 or not 0 <= rsi <= 100
-                or close <= slow
-                or fast <= slow
             ):
+                self._reject("invalid_market_data")
+                return None
+
+            if fast <= slow or close <= slow:
+                self._reject("bearish_ema_trend")
                 return None
 
             relative_volume = self._read_relative_volume(data)
 
-            if (
-                relative_volume < self.MIN_RVOL_FOR_ENTRY
-                or relative_volume >= self.MAX_RVOL_FOR_ENTRY
-            ):
+            if relative_volume < self.MIN_RVOL_FOR_ENTRY:
+                self._reject("below_minimum_rvol")
                 return None
 
-            if (
-                rsi <= self.rsi_threshold
-                or rsi > self.MAX_RSI_FOR_ENTRY
-            ):
+            if relative_volume >= self.MAX_RVOL_FOR_ENTRY:
+                self._reject("excessive_rvol")
+                return None
+
+            if rsi <= self.rsi_threshold:
+                self._reject("rsi_below_threshold")
+                return None
+
+            if rsi > self.MAX_RSI_FOR_ENTRY:
+                self._reject("rsi_too_high")
                 return None
 
             setup = self._setup_type(data, fast, slow, atr)
 
             if setup is None:
+                self._reject("no_valid_setup")
                 return None
 
             extension = (close - fast) / atr
 
-            if (
-                extension < -0.10
-                or extension > self.MAX_EMA_EXTENSION_ATR
-            ):
+            if extension < -0.10:
+                self._reject("price_below_ema_extension")
+                return None
+
+            if extension > self.MAX_EMA_EXTENSION_ATR:
+                self._reject("ema_extension_too_high")
                 return None
 
             if not self._higher_timeframe_is_bullish(
                 higher_timeframe_data
             ):
+                self._reject("higher_timeframe_not_bullish")
                 return None
 
             candle_ok, candle_score = self._candle_quality(current)
 
             if not candle_ok:
+                self._reject("candle_confirmation_failed")
                 return None
 
             ranking_score = self.calculate_ranking_score(
@@ -425,6 +451,7 @@ class SignalEngine:
             )
 
             if ranking_score < self.MINIMUM_RANKING_SCORE:
+                self._reject("below_minimum_ranking_score")
                 return None
 
             htf_score = (
@@ -443,6 +470,7 @@ class SignalEngine:
             )
 
             if entry_quality < self.MINIMUM_ENTRY_QUALITY_SCORE:
+                self._reject("below_minimum_entry_quality")
                 return None
 
             reference_price = close
@@ -451,23 +479,29 @@ class SignalEngine:
                 live_price = float(current_price)
 
                 if not math.isfinite(live_price) or live_price <= 0:
+                    self._reject("invalid_live_price")
                     return None
 
                 if (
                     abs(live_price - close) / atr
                     > self.MAX_LIVE_PRICE_DEVIATION_ATR
                 ):
+                    self._reject("live_price_deviation_too_high")
                     return None
 
                 live_extension = (live_price - fast) / atr
 
-                if (
-                    live_extension < -0.10
-                    or live_extension > self.MAX_EMA_EXTENSION_ATR
-                ):
+                if live_extension < -0.10:
+                    self._reject("live_price_below_extension")
+                    return None
+
+                if live_extension > self.MAX_EMA_EXTENSION_ATR:
+                    self._reject("live_ema_extension_too_high")
                     return None
 
                 reference_price = live_price
+
+            self.last_rejection_reason = "passed"
 
             return TradingSignal(
                 symbol=symbol,
@@ -490,6 +524,7 @@ class SignalEngine:
             IndexError,
             ZeroDivisionError,
         ):
+            self._reject("analysis_exception")
             return None
 
     def get_watchlist_candidate(
