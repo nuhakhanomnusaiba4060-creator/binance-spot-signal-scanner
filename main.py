@@ -1,7 +1,8 @@
+
 """
 Main application entry point for Binance Spot Signal Scanner.
 
-Version: 1.5.2
+Version: 1.5.3
 
 Features:
 - Binance Spot USDT BUY-only scanning.
@@ -9,6 +10,7 @@ Features:
 - Balanced Top 300 -> Top 100 -> Top 50 screening.
 - Detailed screening data-quality diagnostics.
 - Original EMA/RSI entry rules preserved.
+- BUY rejection diagnostics and statistics.
 - Candidate ranking before Telegram delivery.
 - Maximum five unique BUY alerts per scan.
 - Minimum T1 risk/reward ratio of 1:1.5.
@@ -30,7 +32,7 @@ import os
 import signal as system_signal
 import time
 
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -66,6 +68,33 @@ MAXIMUM_ATR_PERCENT = 12.0
 
 TRACKER_TIMEZONE = ZoneInfo("Asia/Dhaka")
 TRACKER_REPORT_HOUR = 9
+
+
+# SignalEngine rejection reason -> scan statistics key.
+REJECTION_STAT_KEYS = {
+    "invalid_symbol": "reject_invalid_symbol",
+    "invalid_timeframe": "reject_invalid_timeframe",
+    "insufficient_data": "reject_insufficient_data",
+    "missing_columns": "reject_missing_columns",
+    "invalid_market_data": "reject_invalid_market_data",
+    "bearish_ema_trend": "reject_bearish_ema_trend",
+    "below_minimum_rvol": "reject_below_minimum_rvol",
+    "excessive_rvol": "reject_excessive_rvol",
+    "rsi_below_threshold": "reject_rsi_below_threshold",
+    "rsi_too_high": "reject_rsi_too_high",
+    "no_valid_setup": "reject_no_valid_setup",
+    "price_below_ema_extension": "reject_price_below_ema_extension",
+    "ema_extension_too_high": "reject_ema_extension_too_high",
+    "higher_timeframe_not_bullish": "reject_higher_timeframe_not_bullish",
+    "candle_confirmation_failed": "reject_candle_confirmation_failed",
+    "below_minimum_ranking_score": "reject_below_minimum_ranking_score",
+    "below_minimum_entry_quality": "reject_below_minimum_entry_quality",
+    "invalid_live_price": "reject_invalid_live_price",
+    "live_price_deviation_too_high": "reject_live_price_deviation_too_high",
+    "live_price_below_extension": "reject_live_price_below_extension",
+    "live_ema_extension_too_high": "reject_live_ema_extension_too_high",
+    "analysis_exception": "reject_analysis_exception",
+}
 
 
 class BinanceSpotScanner:
@@ -141,6 +170,7 @@ class BinanceSpotScanner:
                 4.0,
             ),
         )
+
         # Wider ATR levels for 5m and 15m Spot BUY signals.
         self.short_timeframe_risk_manager = RiskManager(
             stop_loss_multiplier=2.0,
@@ -148,7 +178,7 @@ class BinanceSpotScanner:
             t2_multiplier=4.0,
             t3_multiplier=5.0,
         )
-        
+
         self.database = SignalDatabase(
             database_path=str(database_path),
             cooldown_hours=self.settings.cooldown_hours,
@@ -166,6 +196,43 @@ class BinanceSpotScanner:
         self._candidate_results: list[dict[str, Any]] = []
         self._watchlist_results: list[WatchlistCandidate] = []
         self._enriched_cache: dict[tuple[str, str], Any] = {}
+
+    @staticmethod
+    def _rejection_outcome(reason: str | None) -> str:
+        """Convert SignalEngine rejection reason into a stats key."""
+
+        normalized = str(reason or "").strip()
+
+        if normalized in REJECTION_STAT_KEYS:
+            return REJECTION_STAT_KEYS[normalized]
+
+        return "reject_other"
+
+    @staticmethod
+    def _record_outcome(
+        stats: dict[str, int],
+        outcome: str,
+    ) -> None:
+        """Count normal outcomes and BUY rejection diagnostics."""
+
+        if outcome.startswith("reject_"):
+            stats["no_signal"] = stats.get("no_signal", 0) + 1
+            stats[outcome] = stats.get(outcome, 0) + 1
+            return
+
+        if outcome in stats:
+            stats[outcome] += 1
+
+    @staticmethod
+    def _rejection_stats_template() -> dict[str, int]:
+        """Create independent counters for all known rejection reasons."""
+
+        return {
+            key: 0
+            for key in REJECTION_STAT_KEYS.values()
+        } | {
+            "reject_other": 0,
+        }
 
     def _telegram_is_enabled(self) -> bool:
         """Respect application settings and bot availability."""
@@ -1140,17 +1207,38 @@ class BinanceSpotScanner:
         )
 
         if detected is None:
+            reason = getattr(
+                self.signal_engine,
+                "last_rejection_reason",
+                "unknown",
+            )
+
             if getattr(self, "_collecting_candidates", False):
-                watch = self.signal_engine.get_watchlist_candidate(
-                    symbol,
-                    timeframe,
-                    enriched,
-                )
+                try:
+                    watch = self.signal_engine.get_watchlist_candidate(
+                        symbol,
+                        timeframe,
+                        enriched,
+                    )
 
-                if watch is not None:
-                    self._watchlist_results.append(watch)
+                    if watch is not None:
+                        self._watchlist_results.append(watch)
 
-            return "no_signal"
+                except Exception:
+                    self.logger.exception(
+                        "Watchlist evaluation failed for %s %s",
+                        symbol,
+                        timeframe,
+                    )
+
+            self.logger.debug(
+                "BUY rejected: %s %s reason=%s",
+                symbol,
+                timeframe,
+                reason,
+            )
+
+            return self._rejection_outcome(reason)
 
         if detected.side != "BUY":
             return "not_buy"
@@ -1197,9 +1285,21 @@ class BinanceSpotScanner:
         )
 
         if detected is None:
-            return "stale_entry"
+            reason = getattr(
+                self.signal_engine,
+                "last_rejection_reason",
+                "unknown",
+            )
 
-    
+            self.logger.debug(
+                "Live BUY validation rejected: %s %s reason=%s",
+                symbol,
+                timeframe,
+                reason,
+            )
+
+            return self._rejection_outcome(reason)
+
         # Use wider SL/TP for 5m and 15m.
         # Keep the existing configured multipliers for 1h.
         risk_manager = (
@@ -1266,8 +1366,12 @@ class BinanceSpotScanner:
             "stale_entry": 0,
             "no_htf_data": 0,
             "no_data": 0,
+            "no_signal": 0,
+            "telegram_disabled": 0,
             "errors": 0,
         }
+
+        stats.update(self._rejection_stats_template())
 
         status = "COMPLETED"
         error_message: str | None = None
@@ -1334,8 +1438,10 @@ class BinanceSpotScanner:
                                         timeframe,
                                     )
 
-                                    if outcome in stats:
-                                        stats[outcome] += 1
+                                    self._record_outcome(
+                                        stats,
+                                        outcome,
+                                    )
 
                                 except Exception:
                                     stats["errors"] += 1
@@ -1450,6 +1556,9 @@ class BinanceSpotScanner:
                                 self._watchlist_results
                             )
 
+                            if candidates:
+                                stats["telegram_disabled"] += len(candidates)
+
             if self._stop_requested:
                 status = "WARNING"
                 error_message = (
@@ -1479,7 +1588,7 @@ class BinanceSpotScanner:
             self.logger.info(
                 "Scan complete: Top300=%d Top100=%d Top50=%d "
                 "checked=%d candidates=%d watchlist=%d sent=%d "
-                "errors=%d status=%s duration=%.1fs",
+                "no_signal=%d errors=%d status=%s duration=%.1fs",
                 stats["symbols"],
                 stats["top100"],
                 stats["top50"],
@@ -1487,10 +1596,26 @@ class BinanceSpotScanner:
                 stats["candidates"],
                 stats["watchlist"],
                 stats["signals"],
+                stats["no_signal"],
                 stats["errors"],
                 status,
                 duration,
             )
+
+            rejection_counts = {
+                key: value
+                for key, value in stats.items()
+                if key.startswith("reject_") and value > 0
+            }
+
+            if rejection_counts:
+                self.logger.info(
+                    "BUY rejection diagnostics: %s",
+                    " | ".join(
+                        f"{key}={value}"
+                        for key, value in sorted(rejection_counts.items())
+                    ),
+                )
 
             self._send_scan_report(
                 stats=stats,
