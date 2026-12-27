@@ -16,6 +16,42 @@ logger = logging.getLogger(__name__)
 MINIMUM_T1_RISK_REWARD_RATIO = 1.5
 TELEGRAM_MESSAGE_LIMIT = 3900
 
+SUMMARY_REQUIRED_FIELDS = {
+    "overall",
+    "timeframes",
+    "score_buckets",
+    "quality_buckets",
+    "records",
+}
+
+OVERALL_REQUIRED_FIELDS = {
+    "total",
+    "active",
+    "completed",
+    "ambiguous",
+    "t1_hits",
+    "t2_hits",
+    "t3_hits",
+    "stop_loss",
+    "stop_loss_after_target",
+    "t1_rate",
+    "t2_rate",
+    "t3_rate",
+    "average_mfe_percent",
+}
+
+BUCKET_REQUIRED_FIELDS = {
+    "total",
+    "active",
+    "completed",
+    "ambiguous",
+    "t1_hits",
+    "t2_hits",
+    "t3_hits",
+    "stop_loss",
+    "stop_loss_after_target",
+}
+
 
 class TelegramError(Exception):
     """Raised when Telegram notification fails."""
@@ -34,11 +70,19 @@ class TelegramBot:
     ) -> None:
         self.bot_token = str(bot_token).strip() if bot_token else ""
         self.chat_id = str(chat_id).strip() if chat_id else ""
-        self.timeout = timeout
 
-        if timeout <= 0:
-            raise ValueError("timeout must be greater than zero")
+        if isinstance(timeout, bool):
+            raise ValueError("timeout must be a positive number")
 
+        try:
+            parsed_timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("timeout must be a positive number") from None
+
+        if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+            raise ValueError("timeout must be a positive number")
+
+        self.timeout = parsed_timeout
         self.enabled = bool(self.bot_token and self.chat_id)
         self.session = requests.Session()
 
@@ -47,8 +91,13 @@ class TelegramBot:
             logger.info("Telegram is not configured; notification skipped.")
             return False
 
-        if not message or not message.strip():
+        if not isinstance(message, str) or not message.strip():
             raise ValueError("Telegram message cannot be empty")
+
+        if len(message) > TELEGRAM_MESSAGE_LIMIT:
+            raise TelegramError(
+                "Telegram message exceeds the configured message limit."
+            )
 
         url = f"{self.API_BASE_URL}/bot{self.bot_token}/sendMessage"
 
@@ -67,11 +116,25 @@ class TelegramBot:
             )
             response.raise_for_status()
 
-            result: dict[str, Any] = response.json()
-
-            if not result.get("ok"):
+            try:
+                result = response.json()
+            except (ValueError, TypeError):
                 raise TelegramError(
-                    f"Telegram API error: {result.get('description')}"
+                    "Telegram returned an invalid JSON response."
+                ) from None
+
+            if not isinstance(result, dict):
+                raise TelegramError(
+                    "Telegram returned an invalid response structure."
+                )
+
+            if result.get("ok") is not True:
+                description = result.get(
+                    "description",
+                    "Unknown Telegram API error",
+                )
+                raise TelegramError(
+                    f"Telegram API error: {description}"
                 )
 
             logger.info("Telegram notification sent successfully.")
@@ -87,6 +150,9 @@ class TelegramBot:
         value: Any,
         default: float = 0.0,
     ) -> float:
+        if isinstance(value, bool):
+            return default
+
         try:
             number = float(value)
 
@@ -100,27 +166,57 @@ class TelegramBot:
 
     @staticmethod
     def _count(stats: dict[str, Any], key: str) -> int:
+        """Read a non-negative integer without truncating fractional values."""
+
+        if not isinstance(stats, dict):
+            return 0
+
+        value = stats.get(key, 0)
+
+        if isinstance(value, bool):
+            return 0
+
         try:
-            return max(0, int(stats.get(key, 0)))
+            number = float(value)
         except (TypeError, ValueError, OverflowError):
             return 0
+
+        if (
+            not math.isfinite(number)
+            or number < 0
+            or not number.is_integer()
+        ):
+            return 0
+
+        return int(number)
 
     @staticmethod
     def _split_telegram_message(
         message: str,
         limit: int = TELEGRAM_MESSAGE_LIMIT,
     ) -> list[str]:
-        """Split a report into Telegram-safe chunks without splitting lines."""
+        """Split at line boundaries; never silently truncate report content."""
+
+        if not isinstance(message, str):
+            raise ValueError("Message must be a string")
 
         if not message:
             return []
+
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer")
+
+        if limit <= 0:
+            raise ValueError("limit must be positive")
 
         chunks: list[str] = []
         current = ""
 
         for line in message.splitlines():
             if len(line) > limit:
-                line = line[:limit]
+                raise TelegramError(
+                    "A report line exceeds the Telegram message limit."
+                )
 
             candidate = (
                 current + "\n" + line
@@ -149,7 +245,10 @@ class TelegramBot:
         status: str = "COMPLETED",
         error_message: str | None = None,
     ) -> str:
-        """Format one complete Bengali scan-cycle summary."""
+        """Format one Bengali scan-cycle summary."""
+
+        if not isinstance(stats, dict):
+            raise ValueError("stats must be a dictionary")
 
         count = TelegramBot._count
 
@@ -159,14 +258,14 @@ class TelegramBot:
         status = str(status).upper()
 
         if status == "COMPLETED":
-            heading = "✅ স্ক্যান সম্পন্ন"
+            heading = "স্ক্যান সম্পন্ন"
         elif status == "WARNING":
-            heading = "⚠️ সতর্কতাসহ স্ক্যান"
+            heading = "সতর্কতাসহ স্ক্যান"
         else:
-            heading = "🔴 স্ক্যান ব্যর্থ"
+            heading = "স্ক্যান ব্যর্থ"
 
         message = (
-            "<b>📊 বাইন্যান্স স্পট স্ক্যান রিপোর্ট</b>\n"
+            "<b>বাইন্যান্স স্পট স্ক্যান রিপোর্ট</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>অবস্থা:</b> {heading}\n"
             "━━━━━━━━━━━━━━━━━━\n"
@@ -179,6 +278,7 @@ class TelegramBot:
             f"<b>কুলডাউনে থাকা:</b> {count(stats, 'cooldown')}\n"
             f"<b>ন্যূনতম স্কোরের নিচে:</b> {count(stats, 'below_score')}\n"
             f"<b>T1 R:R 1:1.5-এর নিচে:</b> {count(stats, 'below_risk_reward')}\n"
+            f"<b>Profitability Gate-এ বাতিল:</b> {count(stats, 'profitability_rejected')}\n"
             f"<b>Entry Price অগ্রহণযোগ্য:</b> {count(stats, 'stale_entry')}\n"
             f"<b>Higher Timeframe তথ্য পাওয়া যায়নি:</b> {count(stats, 'no_htf_data')}\n"
             f"<b>বাজারের তথ্য পাওয়া যায়নি:</b> {count(stats, 'no_data')}\n"
@@ -197,22 +297,22 @@ class TelegramBot:
         if count(stats, "signals") > 0:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "🟢 BUY সংকেত সফলভাবে পাঠানো হয়েছে।"
+                "BUY সংকেত সফলভাবে পাঠানো হয়েছে।"
             )
         elif status == "COMPLETED":
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "ℹ️ এই স্ক্যানে কোনো যোগ্য BUY সংকেত পাওয়া যায়নি।"
+                "এই স্ক্যানে কোনো যোগ্য BUY সংকেত পাওয়া যায়নি।"
             )
         elif status == "WARNING":
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "⚠️ স্ক্যান সম্পন্ন হয়েছে, তবে কিছু সমস্যা হয়েছে।"
+                "স্ক্যান সম্পন্ন হয়েছে, তবে কিছু সমস্যা হয়েছে।"
             )
         else:
             message += (
                 "━━━━━━━━━━━━━━━━━━\n"
-                "🔴 স্ক্যান সম্পূর্ণভাবে সফল হয়নি।"
+                "স্ক্যান সম্পূর্ণভাবে সফল হয়নি।"
             )
 
         return message
@@ -243,17 +343,17 @@ class TelegramBot:
             return ""
 
         lines = [
-            "<b>👀 BUY WATCHLIST — এখনো BUY নয়</b>",
+            "<b>BUY WATCHLIST — এখনো BUY নয়</b>",
             "━━━━━━━━━━━━━━━━━━",
         ]
 
         for item in candidates[:10]:
             symbol = escape(
-                str(getattr(item, "symbol", "UNKNOWN"))
+                str(getattr(item, "symbol", "UNKNOWN"))[:40]
             )
 
             timeframe = escape(
-                str(getattr(item, "timeframe", ""))
+                str(getattr(item, "timeframe", ""))[:10]
             )
 
             price = TelegramBot._safe_number(
@@ -335,7 +435,16 @@ class TelegramBot:
         if not message:
             return False
 
-        return self.send_message(message)
+        chunks = self._split_telegram_message(message)
+
+        sent_any = False
+
+        for chunk in chunks:
+            if not self.send_message(chunk):
+                return False
+            sent_any = True
+
+        return sent_any
 
     @staticmethod
     def format_signal(
@@ -353,7 +462,10 @@ class TelegramBot:
             value: Any,
             precision: int = 8,
         ) -> str:
-            numeric = float(value)
+            numeric = TelegramBot._safe_number(
+                value,
+                default=float("nan"),
+            )
 
             if not math.isfinite(numeric):
                 raise ValueError(
@@ -362,8 +474,14 @@ class TelegramBot:
 
             return f"{numeric:.{precision}g}"
 
-        entry = float(risk.entry_price)
-        stop = float(risk.stop_loss)
+        entry = TelegramBot._safe_number(
+            getattr(risk, "entry_price", None),
+            default=float("nan"),
+        )
+        stop = TelegramBot._safe_number(
+            getattr(risk, "stop_loss", None),
+            default=float("nan"),
+        )
 
         t1_value = getattr(risk, "t1", None)
 
@@ -393,12 +511,13 @@ class TelegramBot:
                 "Risk data must contain T1, T2 and T3."
             )
 
-        t1 = float(t1_value)
-        t2 = float(t2_value)
-        t3 = float(t3_value)
+        t1 = TelegramBot._safe_number(t1_value, default=float("nan"))
+        t2 = TelegramBot._safe_number(t2_value, default=float("nan"))
+        t3 = TelegramBot._safe_number(t3_value, default=float("nan"))
 
-        atr = float(
-            getattr(risk, "atr", getattr(signal, "atr", 0.0))
+        atr = TelegramBot._safe_number(
+            getattr(risk, "atr", getattr(signal, "atr", 0.0)),
+            default=float("nan"),
         )
 
         if not all(
@@ -412,9 +531,7 @@ class TelegramBot:
 
         stop_distance = entry - stop
 
-        def target_metrics(
-            target: float,
-        ) -> tuple[float, float]:
+        def target_metrics(target: float) -> tuple[float, float]:
             return (
                 (target - entry) / entry * 100,
                 (target - entry) / stop_distance,
@@ -431,25 +548,21 @@ class TelegramBot:
 
         stop_distance_pct = stop_distance / entry * 100
 
-        symbol = escape(str(signal.symbol).upper())
-        timeframe = escape(str(signal.timeframe))
+        symbol = escape(str(getattr(signal, "symbol", "")).upper())
+        timeframe = escape(str(getattr(signal, "timeframe", "")))
 
         score = TelegramBot._safe_number(
             getattr(signal, "score", 0.0)
         )
-
         rsi = TelegramBot._safe_number(
             getattr(signal, "rsi", 0.0)
         )
-
         rvol = TelegramBot._safe_number(
             getattr(signal, "relative_volume", 0.0)
         )
-
         quality = TelegramBot._safe_number(
             getattr(signal, "entry_quality_score", 0.0)
         )
-
         current_price = TelegramBot._safe_number(
             getattr(signal, "current_price", 0.0)
         )
@@ -484,9 +597,9 @@ class TelegramBot:
             )
 
         rvol_status = (
-            "🟢 STRONG — শক্তিশালী Volume"
+            "STRONG — শক্তিশালী Volume"
             if confirmation == "STRONG"
-            else "🟡 MINIMUM — ন্যূনতম Volume"
+            else "MINIMUM — ন্যূনতম Volume"
         )
 
         raw_timestamp = str(
@@ -521,10 +634,8 @@ class TelegramBot:
                 "Signal Timestamp-এর Format সঠিক নয়।"
             )
 
-        rvol_text = number(rvol, 4) + "x"
-
         return (
-            "🟢 <b>বাইন্যান্স স্পট BUY সংকেত</b>\n"
+            "<b>বাইন্যান্স স্পট BUY সংকেত</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>কয়েন জোড়া:</b> {symbol}\n"
             f"<b>সময়কাল:</b> {timeframe}\n"
@@ -550,7 +661,7 @@ class TelegramBot:
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>ATR 14:</b> {number(atr)}\n"
             f"<b>RSI 14:</b> {number(rsi, 4)}\n"
-            f"<b>আপেক্ষিক লেনদেনের পরিমাণ:</b> {rvol_text}\n"
+            f"<b>আপেক্ষিক লেনদেনের পরিমাণ:</b> {number(rvol, 4)}x\n"
             f"<b>RVOL Confirmation:</b> {rvol_status}\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"<b>কৌশল:</b> "
@@ -574,25 +685,132 @@ class TelegramBot:
         return self.send_message(message)
 
     @staticmethod
+    def _validate_tracker_summary(
+        summary: dict[str, Any],
+    ) -> None:
+        """Validate the exact Summary Contract returned by SignalDatabase."""
+
+        if not isinstance(summary, dict):
+            raise ValueError("Tracker summary must be a dictionary.")
+
+        missing = SUMMARY_REQUIRED_FIELDS - set(summary)
+
+        if missing:
+            raise ValueError(
+                "Tracker summary is missing fields: "
+                + ", ".join(sorted(missing))
+            )
+
+        overall = summary["overall"]
+
+        if not isinstance(overall, dict):
+            raise ValueError("summary['overall'] must be a dictionary.")
+
+        missing_overall = OVERALL_REQUIRED_FIELDS - set(overall)
+
+        if missing_overall:
+            raise ValueError(
+                "Tracker overall is missing fields: "
+                + ", ".join(sorted(missing_overall))
+            )
+
+        for key in ("timeframes", "score_buckets", "quality_buckets"):
+            if not isinstance(summary[key], dict):
+                raise ValueError(f"summary['{key}'] must be a dictionary.")
+
+        if not isinstance(summary["records"], list):
+            raise ValueError("summary['records'] must be a list.")
+
+        for key in ("timeframes", "score_buckets", "quality_buckets"):
+            for bucket_name, metrics in summary[key].items():
+                if not isinstance(metrics, dict):
+                    raise ValueError(
+                        f"Invalid metrics for {key}.{bucket_name}"
+                    )
+
+                missing_metrics = BUCKET_REQUIRED_FIELDS - set(metrics)
+
+                if missing_metrics:
+                    raise ValueError(
+                        f"{key}.{bucket_name} is missing fields: "
+                        + ", ".join(sorted(missing_metrics))
+                    )
+
+        for key in (
+            "total",
+            "active",
+            "completed",
+            "ambiguous",
+            "t1_hits",
+            "t2_hits",
+            "t3_hits",
+            "stop_loss",
+            "stop_loss_after_target",
+        ):
+            value = overall[key]
+
+            if isinstance(value, bool):
+                raise ValueError(f"Invalid overall.{key}")
+
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"Invalid overall.{key}") from None
+
+            if not math.isfinite(number) or number < 0 or not number.is_integer():
+                raise ValueError(f"Invalid overall.{key}")
+
+        for key in (
+            "t1_rate",
+            "t2_rate",
+            "t3_rate",
+            "average_mfe_percent",
+        ):
+            value = overall[key]
+
+            if isinstance(value, bool):
+                raise ValueError(f"Invalid overall.{key}")
+
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"Invalid overall.{key}") from None
+
+            if not math.isfinite(number) or number < 0:
+                raise ValueError(f"Invalid overall.{key}")
+
+            if key.endswith("_rate") and number > 100:
+                raise ValueError(f"Invalid overall.{key}")
+
+        for index, row in enumerate(summary["records"]):
+            if not isinstance(row, dict):
+                raise ValueError(
+                    f"Tracker record at index {index} must be a dictionary."
+                )
+
+            status = str(row.get("status", "")).upper()
+
+            if status not in {
+                "ACTIVE",
+                "AMBIGUOUS",
+                "STOP_LOSS",
+                "STOP_LOSS_AFTER_TARGET",
+                "T3_HIT",
+            }:
+                raise ValueError(
+                    f"Invalid tracker record status at index {index}."
+                )
+
+    @staticmethod
     def format_tracker_report(
         summary: dict[str, Any],
     ) -> str:
-        """Format seven-day metrics and symbol-level results."""
+        """Format the canonical seven-day database summary."""
 
-        if not isinstance(summary, dict):
-            raise ValueError(
-                "Tracker summary must be a dictionary."
-            )
+        TelegramBot._validate_tracker_summary(summary)
 
-        overall = summary.get("overall", {})
-
-        if not isinstance(overall, dict):
-            overall = {}
-
-        records = summary.get("records", [])
-
-        if not isinstance(records, list):
-            records = []
+        overall = summary["overall"]
+        records = summary["records"]
 
         def count(
             data: dict[str, Any],
@@ -627,7 +845,7 @@ class TelegramBot:
             if row.get("t3_hit"):
                 targets.append("T3")
 
-            return ", ".join(targets) if targets else "Target তথ্য নেই"
+            return ", ".join(targets) if targets else "কোনো Target পূরণ হয়নি"
 
         total = count(overall, "total")
         active = count(overall, "active")
@@ -645,11 +863,11 @@ class TelegramBot:
         t3_hits = count(overall, "t3_hits")
 
         average_mfe = percentage(
-            overall.get("average_mfe_percent", 0.0)
+            overall["average_mfe_percent"]
         )
 
         lines = [
-            "<b>📈 ৭ দিনের BUY SIGNAL TRACKER REPORT</b>",
+            "<b>৭ দিনের BUY SIGNAL TRACKER REPORT</b>",
             "━━━━━━━━━━━━━━━━━━",
             "<b>ট্র্যাকিং সারাংশ</b>",
             f"মোট BUY সংকেত: <b>{total}</b>",
@@ -661,9 +879,9 @@ class TelegramBot:
             f"T1 Hit: <b>{t1_hits}</b>",
             f"T2 Hit: <b>{t2_hits}</b>",
             f"T3 Hit: <b>{t3_hits}</b>",
-            f"T1 Hit Rate: <b>{percentage(overall.get('t1_rate', 0))}</b>",
-            f"T2 Hit Rate: <b>{percentage(overall.get('t2_rate', 0))}</b>",
-            f"T3 Hit Rate: <b>{percentage(overall.get('t3_rate', 0))}</b>",
+            f"T1 Hit Rate: <b>{percentage(overall['t1_rate'])}</b>",
+            f"T2 Hit Rate: <b>{percentage(overall['t2_rate'])}</b>",
+            f"T3 Hit Rate: <b>{percentage(overall['t3_rate'])}</b>",
             "━━━━━━━━━━━━━━━━━━",
             "<b>Stop Loss Performance</b>",
             f"সরাসরি Stop Loss: <b>{stop_loss}</b>",
@@ -674,8 +892,7 @@ class TelegramBot:
 
         confirmed = [
             row for row in records
-            if isinstance(row, dict)
-            and str(row.get("status", "")).upper() != "AMBIGUOUS"
+            if str(row.get("status", "")).upper() != "AMBIGUOUS"
         ]
 
         def append_symbol_section(
@@ -683,10 +900,12 @@ class TelegramBot:
             selected: list[dict[str, Any]],
             detail: Any,
         ) -> None:
-            lines.extend([
-                "━━━━━━━━━━━━━━━━━━",
-                f"<b>{title} ({len(selected)})</b>",
-            ])
+            lines.extend(
+                [
+                    "━━━━━━━━━━━━━━━━━━",
+                    f"<b>{title} ({len(selected)})</b>",
+                ]
+            )
 
             if not selected:
                 lines.append("কোনো কয়েন নেই।")
@@ -705,11 +924,8 @@ class TelegramBot:
                 )
 
         append_symbol_section(
-            "🎯 T1 Hit কয়েন",
-            [
-                row for row in confirmed
-                if row.get("t1_hit")
-            ],
+            "T1 Hit কয়েন",
+            [row for row in confirmed if row.get("t1_hit")],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
                 f"T1 {price(row.get('t1'))}"
@@ -717,11 +933,8 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "🎯 T2 Hit কয়েন",
-            [
-                row for row in confirmed
-                if row.get("t2_hit")
-            ],
+            "T2 Hit কয়েন",
+            [row for row in confirmed if row.get("t2_hit")],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
                 f"T2 {price(row.get('t2'))}"
@@ -729,11 +942,8 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "🏆 T3 Hit কয়েন",
-            [
-                row for row in confirmed
-                if row.get("t3_hit")
-            ],
+            "T3 Hit কয়েন",
+            [row for row in confirmed if row.get("t3_hit")],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
                 f"T3 {price(row.get('t3'))}"
@@ -741,11 +951,10 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "🔴 সরাসরি SL Hit কয়েন",
+            "সরাসরি SL Hit কয়েন",
             [
                 row for row in records
-                if isinstance(row, dict)
-                and str(row.get("status", "")).upper() == "STOP_LOSS"
+                if str(row.get("status", "")).upper() == "STOP_LOSS"
             ],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
@@ -754,11 +963,10 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "⚠️ Target-এর পর SL Hit কয়েন",
+            "Target-এর পর SL Hit কয়েন",
             [
                 row for row in records
-                if isinstance(row, dict)
-                and str(row.get("status", "")).upper()
+                if str(row.get("status", "")).upper()
                 == "STOP_LOSS_AFTER_TARGET"
             ],
             lambda row: (
@@ -768,11 +976,10 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "⏳ চলমান BUY সংকেত",
+            "চলমান BUY সংকেত",
             [
                 row for row in records
-                if isinstance(row, dict)
-                and str(row.get("status", "")).upper() == "ACTIVE"
+                if str(row.get("status", "")).upper() == "ACTIVE"
             ],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
@@ -782,11 +989,10 @@ class TelegramBot:
         )
 
         append_symbol_section(
-            "❔ Ambiguous সংকেত",
+            "Ambiguous সংকেত",
             [
                 row for row in records
-                if isinstance(row, dict)
-                and str(row.get("status", "")).upper() == "AMBIGUOUS"
+                if str(row.get("status", "")).upper() == "AMBIGUOUS"
             ],
             lambda row: (
                 f"Entry {price(row.get('entry_price'))} | "
@@ -797,61 +1003,63 @@ class TelegramBot:
 
         def append_breakdown(
             title: str,
-            data: Any,
+            data: dict[str, Any],
         ) -> None:
-            if not isinstance(data, dict) or not data:
+            if not data:
                 return
 
-            lines.extend([
-                "━━━━━━━━━━━━━━━━━━",
-                f"<b>{title}</b>",
-            ])
+            lines.extend(
+                [
+                    "━━━━━━━━━━━━━━━━━━",
+                    f"<b>{title}</b>",
+                ]
+            )
 
             for bucket, metrics in sorted(
                 data.items(),
                 key=lambda item: str(item[0]),
             ):
-                if not isinstance(metrics, dict):
-                    continue
-
                 label = escape(str(bucket)[:30])
 
                 lines.append(
                     f"<b>{label}</b>\n"
                     f"মোট: {count(metrics, 'total')} | "
                     f"Active: {count(metrics, 'active')} | "
+                    f"Completed: {count(metrics, 'completed')} | "
+                    f"Ambiguous: {count(metrics, 'ambiguous')}\n"
                     f"T1: {count(metrics, 't1_hits')} | "
                     f"T2: {count(metrics, 't2_hits')} | "
                     f"T3: {count(metrics, 't3_hits')} | "
-                    f"SL: {count(metrics, 'stop_loss') + count(metrics, 'stop_loss_after_target')} | "
-                    f"Ambiguous: {count(metrics, 'ambiguous')}"
+                    f"SL: {count(metrics, 'stop_loss') + count(metrics, 'stop_loss_after_target')}"
                 )
 
         append_breakdown(
             "Timeframe অনুযায়ী ফলাফল",
-            summary.get("timeframes"),
+            summary["timeframes"],
         )
 
         append_breakdown(
             "Ranking Score অনুযায়ী ফলাফল",
-            summary.get("score_buckets"),
+            summary["score_buckets"],
         )
 
         append_breakdown(
             "Entry Quality অনুযায়ী ফলাফল",
-            summary.get("quality_buckets"),
+            summary["quality_buckets"],
         )
 
-        lines.extend([
-            "━━━━━━━━━━━━━━━━━━",
-            "<i>শুধু সম্পূর্ণ বন্ধ হওয়া candle দিয়ে ফলাফল মূল্যায়ন করা হয়।</i>",
-            "<i>একই candle-এ SL ও Target স্পর্শ করলে Ambiguous হিসেবে গণ্য হয়।</i>",
-            "<i>Ambiguous সংকেত নিশ্চিত Target Hit হিসেবে গণনা করা হয় না।</i>",
-            "<i>Active সংকেতকে Win বা Loss হিসেবে গণনা করা হয় না।</i>",
-            "<i>Target Hit Rate সম্পন্ন ও Ambiguous নয় এমন সংকেতের ভিত্তিতে হিসাব করা হয়।</i>",
-            "<i>একটি কয়েন একাধিক Target পূরণ করলে একাধিক Target তালিকায় দেখা যাবে।</i>",
-            "<i>এটি অতীতের signal performance; ভবিষ্যৎ লাভের নিশ্চয়তা নয়।</i>",
-        ])
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━━━━━",
+                "<i>শুধু সম্পূর্ণ বন্ধ হওয়া candle দিয়ে ফলাফল মূল্যায়ন করা হয়।</i>",
+                "<i>একই candle-এ SL ও Target স্পর্শ করলে Ambiguous হিসেবে গণ্য হয়।</i>",
+                "<i>Ambiguous সংকেত নিশ্চিত Target Hit হিসেবে গণনা করা হয় না।</i>",
+                "<i>Active সংকেতকে Win বা Loss হিসেবে গণনা করা হয় না।</i>",
+                "<i>Target Hit Rate-এর denominator থেকে Ambiguous সংকেত বাদ।</i>",
+                "<i>একটি কয়েন একাধিক Target পূরণ করলে একাধিক Target তালিকায় দেখা যাবে।</i>",
+                "<i>এটি অতীতের signal performance; ভবিষ্যৎ লাভের নিশ্চয়তা নয়।</i>",
+            ]
+        )
 
         return "\n".join(lines)
 
@@ -859,24 +1067,27 @@ class TelegramBot:
         self,
         summary: dict[str, Any],
     ) -> bool:
-        """Send seven-day rolling tracker report in Telegram-safe chunks."""
-
-        if not isinstance(summary, dict):
-            raise ValueError("Tracker summary must be a dictionary.")
+        """Send the seven-day tracker report in Telegram-safe chunks."""
 
         report = self.format_tracker_report(summary)
-        chunks = self._split_telegram_message(report)
+
+        # Reserve space for the chunk heading before splitting.
+        prefix_reserve = 80
+        chunks = self._split_telegram_message(
+            report,
+            limit=TELEGRAM_MESSAGE_LIMIT - prefix_reserve,
+        )
 
         if not chunks:
             return False
 
-        sent_any = False
+        total_chunks = len(chunks)
 
         for index, chunk in enumerate(chunks, start=1):
-            if len(chunks) > 1:
+            if total_chunks > 1:
                 prefix = (
                     f"<b>৭ দিনের Tracker Report "
-                    f"({index}/{len(chunks)})</b>\n"
+                    f"({index}/{total_chunks})</b>\n"
                 )
                 chunk = prefix + chunk
 
@@ -888,9 +1099,7 @@ class TelegramBot:
             if not self.send_message(chunk):
                 return False
 
-            sent_any = True
-
-        return sent_any
+        return True
 
     def close(self) -> None:
         self.session.close()
