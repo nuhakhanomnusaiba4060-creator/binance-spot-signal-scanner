@@ -9,6 +9,7 @@ from typing import Any
 from profitability import (
     DEFAULT_FEE_RATE,
     DEFAULT_INVESTMENT,
+    DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT,
     DEFAULT_MAXIMUM_LOSS,
     DEFAULT_MAXIMUM_SPREAD_PERCENT,
     DEFAULT_MINIMUM_NET_PROFIT,
@@ -25,12 +26,14 @@ def evaluate_candidate_profitability(
     signal: Any,
     risk: Any,
 ):
-    """Approve a BUY candidate only if estimated net profitability passes."""
+    """Approve a BUY only when estimated Spot profitability passes."""
 
     if str(getattr(signal, "side", "")).upper() != "BUY":
         return None
 
-    symbol = str(getattr(signal, "symbol", "")).strip().upper()
+    symbol = str(
+        getattr(signal, "symbol", "")
+    ).strip().upper()
 
     if not symbol.endswith("USDT"):
         logger.warning(
@@ -40,7 +43,7 @@ def evaluate_candidate_profitability(
         return None
 
     try:
-        # Fetch current Binance Spot 24h ticker data.
+        # Fetch Binance Spot 24-hour ticker data.
         tickers = client.get_24h_tickers()
 
         if not isinstance(tickers, list):
@@ -68,7 +71,10 @@ def evaluate_candidate_profitability(
         target_value = getattr(risk, "t1", None)
 
         if target_value is None:
-            target_value = getattr(risk, "take_profit")
+            target_value = getattr(risk, "take_profit", None)
+
+        if target_value is None:
+            raise ValueError("T1 target is missing.")
 
         target = float(target_value)
 
@@ -85,17 +91,22 @@ def evaluate_candidate_profitability(
             maximum_loss_usdt=DEFAULT_MAXIMUM_LOSS,
             minimum_net_reward_risk=DEFAULT_MINIMUM_NET_RR,
             maximum_spread_percent=DEFAULT_MAXIMUM_SPREAD_PERCENT,
+            maximum_entry_deviation_percent=(
+                DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT
+            ),
         )
 
         logger.info(
             "Profitability %s %s | Net=$%.4f | Loss=$%.4f "
-            "| Net RR=%.2f | Spread=%.3f%% | %s",
+            "| Net RR=%.2f | Spread=%.3f%% "
+            "| Entry Deviation=%.3f%% | %s",
             symbol,
             getattr(signal, "timeframe", "UNKNOWN"),
             result.net_profit_usdt,
             result.estimated_stop_loss_usdt,
             result.net_reward_risk_ratio,
             result.spread_percent,
+            result.entry_deviation_percent,
             result.rejection_reason,
         )
 
