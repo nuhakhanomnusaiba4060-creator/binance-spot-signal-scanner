@@ -44,6 +44,7 @@ from binance_client import BinanceClient
 from config import ConfigError, get_settings
 from indicators import calculate_indicators
 from logger import setup_logger
+from profitability_gate import evaluate_candidate_profitability
 from market_data import MarketDataProvider
 from risk_manager import RiskManager
 from signal_database import SignalDatabase
@@ -439,7 +440,7 @@ class BinanceSpotScanner:
         self,
         candidate: dict[str, Any],
     ) -> str:
-        """Send one approved BUY signal and save after confirmation."""
+        """Deliver BUY only after live net-profitability approval."""
 
         detected = candidate["signal"]
         risk = candidate["risk"]
@@ -450,15 +451,37 @@ class BinanceSpotScanner:
 
         if not self._has_minimum_t1_risk_reward(risk):
             self.logger.warning(
-                "BUY signal rejected: T1 R:R below 1:1.5 for %s %s",
+                "BUY rejected: gross T1 R:R below 1:1.5 for %s %s",
                 detected.symbol,
                 detected.timeframe,
             )
             return "below_risk_reward"
 
+        # Live Binance quote + fees + slippage + net risk/reward check.
+        profitability = evaluate_candidate_profitability(
+            client=self.client,
+            signal=detected,
+            risk=risk,
+        )
+
+        if profitability is None or not profitability.qualifies:
+            reason = (
+                profitability.rejection_reason
+                if profitability is not None
+                else "LIVE_QUOTE_OR_CALCULATION_FAILED"
+            )
+
+            self.logger.warning(
+                "BUY rejected by profitability gate: %s %s reason=%s",
+                detected.symbol,
+                detected.timeframe,
+                reason,
+            )
+            return "profitability_rejected"
+
         if not self._telegram_is_enabled():
             self.logger.warning(
-                "Telegram disabled; BUY signal detected but not delivered."
+                "Telegram disabled; approved BUY was not delivered."
             )
             return "telegram_disabled"
 
@@ -475,6 +498,31 @@ class BinanceSpotScanner:
                     detected.timeframe,
                 )
                 return "alert_failed"
+
+            # Save only after confirmed Telegram delivery.
+            self.database.save_signal(record)
+
+            self.logger.info(
+                "PROFITABLE BUY SENT: %s %s | Net=$%.4f "
+                "| Net ROI=%.2f%% | Estimated Loss=$%.4f "
+                "| Net RR=%.2f",
+                detected.symbol,
+                detected.timeframe,
+                profitability.net_profit_usdt,
+                profitability.net_roi_percent,
+                profitability.estimated_stop_loss_usdt,
+                profitability.net_reward_risk_ratio,
+            )
+
+            return "signal"
+
+        except Exception:
+            self.logger.exception(
+                "Signal delivery/save failed for %s %s",
+                detected.symbol,
+                detected.timeframe,
+            )
+            return "alert_failed"
 
             # Save only after confirmed Telegram delivery.
             self.database.save_signal(record)
@@ -1363,6 +1411,10 @@ class BinanceSpotScanner:
             "cooldown": 0,
             "below_score": 0,
             "below_risk_reward": 0,
+            "below_score": 0,
+            "below_risk_reward": 0,
+            "profitability_rejected": 0,
+            "stale_entry": 0,            
             "stale_entry": 0,
             "no_htf_data": 0,
             "no_data": 0,
