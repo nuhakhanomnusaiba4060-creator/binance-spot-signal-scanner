@@ -1554,9 +1554,12 @@ class BinanceSpotScanner:
                                             candidate["signal"].symbol
                                         ).upper()
                                     )
-
+                                    
                                 elif result == "below_risk_reward":
                                     stats["below_risk_reward"] += 1
+
+                                elif result == "profitability_rejected":
+                                    stats["profitability_rejected"] += 1
 
                                 elif result == "alert_failed":
                                     stats["errors"] += 1
