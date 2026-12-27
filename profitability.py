@@ -14,26 +14,38 @@ import math
 DEFAULT_INVESTMENT = 10.0
 DEFAULT_MINIMUM_NET_PROFIT = 1.0
 DEFAULT_MAXIMUM_LOSS = 0.50
+
 DEFAULT_FEE_RATE = 0.001
 DEFAULT_SLIPPAGE_RATE = 0.0005
+
 DEFAULT_MINIMUM_NET_RR = 1.5
 DEFAULT_MAXIMUM_SPREAD_PERCENT = 0.30
+
+# Maximum permitted price increase above the planned entry.
+DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT = 0.30
 
 
 @dataclass(frozen=True, slots=True)
 class ProfitabilityEstimate:
     investment_usdt: float
     quantity: float
+
     estimated_buy_price: float
     estimated_t1_sell_price: float
+
     buy_fee_usdt: float
     sell_fee_usdt: float
+
     gross_profit_usdt: float
     net_profit_usdt: float
     net_roi_percent: float
+
     estimated_stop_loss_usdt: float
     net_reward_risk_ratio: float
+
     spread_percent: float
+    entry_deviation_percent: float
+
     qualifies: bool
     rejection_reason: str
 
@@ -52,8 +64,11 @@ def estimate_spot_profitability(
     maximum_loss_usdt: float = DEFAULT_MAXIMUM_LOSS,
     minimum_net_reward_risk: float = DEFAULT_MINIMUM_NET_RR,
     maximum_spread_percent: float = DEFAULT_MAXIMUM_SPREAD_PERCENT,
+    maximum_entry_deviation_percent: float = (
+        DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT
+    ),
 ) -> ProfitabilityEstimate:
-    """Calculate conservative net profit and risk for a Spot BUY."""
+    """Calculate conservative net profitability for a Spot BUY."""
 
     values = {
         "investment_usdt": investment_usdt,
@@ -68,6 +83,9 @@ def estimate_spot_profitability(
         "maximum_loss_usdt": maximum_loss_usdt,
         "minimum_net_reward_risk": minimum_net_reward_risk,
         "maximum_spread_percent": maximum_spread_percent,
+        "maximum_entry_deviation_percent": (
+            maximum_entry_deviation_percent
+        ),
     }
 
     parsed = {}
@@ -89,15 +107,21 @@ def estimate_spot_profitability(
     entry = parsed["entry_reference_price"]
     stop = parsed["stop_price"]
     target = parsed["target_price"]
+
     bid = parsed["bid_price"]
     ask = parsed["ask_price"]
+
     fee = parsed["fee_rate"]
     slippage = parsed["slippage_rate"]
 
     minimum_profit = parsed["minimum_net_profit_usdt"]
     maximum_loss = parsed["maximum_loss_usdt"]
     minimum_rr = parsed["minimum_net_reward_risk"]
+
     maximum_spread = parsed["maximum_spread_percent"]
+    maximum_entry_deviation = parsed[
+        "maximum_entry_deviation_percent"
+    ]
 
     if investment <= 0:
         raise ValueError("Investment must be positive.")
@@ -117,21 +141,35 @@ def estimate_spot_profitability(
     if minimum_profit < 0:
         raise ValueError("Minimum profit cannot be negative.")
 
-    if maximum_loss <= 0 or minimum_rr <= 0:
-        raise ValueError("Invalid risk limits.")
+    if maximum_loss <= 0:
+        raise ValueError("Maximum loss must be positive.")
+
+    if minimum_rr <= 0:
+        raise ValueError("Minimum reward/risk must be positive.")
 
     if maximum_spread <= 0:
-        raise ValueError("Invalid spread limit.")
+        raise ValueError("Maximum spread must be positive.")
+
+    if maximum_entry_deviation < 0:
+        raise ValueError(
+            "Maximum entry deviation cannot be negative."
+        )
 
     if not stop < entry < target:
         raise ValueError(
             "BUY levels must satisfy stop < entry < target."
         )
 
+    # Live market spread.
     midpoint = (bid + ask) / 2.0
 
     spread_percent = (
         (ask - bid) / midpoint
+    ) * 100.0
+
+    # Reject if the current Ask is too far above planned Entry.
+    entry_deviation_percent = (
+        (ask - entry) / entry
     ) * 100.0
 
     # Conservative estimated execution prices.
@@ -186,6 +224,9 @@ def estimate_spot_profitability(
     if spread_percent > maximum_spread:
         rejection_reasons.append("SPREAD_TOO_HIGH")
 
+    if entry_deviation_percent > maximum_entry_deviation:
+        rejection_reasons.append("ENTRY_PRICE_TOO_HIGH")
+
     if net_profit < minimum_profit:
         rejection_reasons.append("NET_PROFIT_BELOW_MINIMUM")
 
@@ -210,6 +251,7 @@ def estimate_spot_profitability(
         estimated_stop_loss_usdt=estimated_loss,
         net_reward_risk_ratio=net_rr,
         spread_percent=spread_percent,
+        entry_deviation_percent=entry_deviation_percent,
         qualifies=qualifies,
         rejection_reason=(
             ",".join(rejection_reasons)
