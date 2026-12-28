@@ -35,7 +35,7 @@ COMPLETED_STATUSES = {
 
 TERMINAL_STATUSES = VALID_STATUSES - {"ACTIVE"}
 
-SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{2,30}USDT$")
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{1,30}USDT$")
 
 
 class SignalDatabase:
