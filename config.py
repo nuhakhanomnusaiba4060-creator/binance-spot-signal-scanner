@@ -72,7 +72,7 @@ class Settings:
     request_timeout_seconds: float = 10.0
     max_retries: int = 3
     retry_backoff_seconds: float = 1.0
-    scan_interval_seconds: int = 60
+    scan_interval_seconds: int = 600
 
     # Indicators
     ema_fast_period: int = 9
@@ -95,7 +95,7 @@ class Settings:
     database_path: Path = Path("storage/signals.db")
     log_level: str = "INFO"
 
-    @classmethod
+@classmethod
     def from_env(cls) -> "Settings":
         """Load and validate settings from environment variables."""
 
@@ -125,7 +125,7 @@ class Settings:
             ),
 
             scan_interval_seconds=_env_int(
-                "SCAN_INTERVAL_SECONDS", 60
+                "SCAN_INTERVAL_SECONDS", 600
             ),
 
             ema_fast_period=_env_int("EMA_FAST_PERIOD", 9),
@@ -169,7 +169,7 @@ class Settings:
         settings.validate()
         return settings
 
-    @property
+@property
     def telegram_enabled(self) -> bool:
         """Check whether Telegram credentials are configured."""
 
