@@ -17,6 +17,10 @@ DEFAULT_SLIPPAGE_RATE = 0.0005
 DEFAULT_MINIMUM_NET_RR = 1.2
 DEFAULT_MAXIMUM_SPREAD_PERCENT = 0.30
 
+# Stop-loss farther than this, or T1 nearer than this, is rejected.
+MAXIMUM_STOP_PERCENT = 3.0
+MINIMUM_TARGET_PERCENT = 1.0
+
 # Maximum permitted price increase above the planned entry.
 DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT = 0.30
 
@@ -199,6 +203,12 @@ def estimate_spot_profitability( *, investment_usdt: float, entry_reference_pric
     ) * 100.0
 
     rejection_reasons = []
+
+    if (entry - stop) / entry * 100.0 > MAXIMUM_STOP_PERCENT + 1e-9:
+        rejection_reasons.append("STOP_TOO_WIDE")
+
+    if (target - entry) / entry * 100.0 < MINIMUM_TARGET_PERCENT:
+        rejection_reasons.append("TARGET_TOO_SMALL")
 
     if spread_percent > maximum_spread:
         rejection_reasons.append("SPREAD_TOO_HIGH")
