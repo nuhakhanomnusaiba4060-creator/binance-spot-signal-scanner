@@ -1,9 +1,5 @@
 
-"""Conservative Binance Spot profitability calculator.
-
-BUY-only analysis. No order execution.
-All profit and loss estimates include trading fees and slippage.
-"""
+"""Conservative Binance Spot profitability calculator. BUY-only analysis. No order execution. All profit and loss estimates include trading fees and slippage. """
 
 from __future__ import annotations
 
@@ -12,13 +8,13 @@ import math
 
 
 DEFAULT_INVESTMENT = 10.0
-DEFAULT_MINIMUM_NET_PROFIT = 1.0
+DEFAULT_MINIMUM_NET_PROFIT = 0.10
 DEFAULT_MAXIMUM_LOSS = 0.50
 
 DEFAULT_FEE_RATE = 0.001
 DEFAULT_SLIPPAGE_RATE = 0.0005
 
-DEFAULT_MINIMUM_NET_RR = 1.5
+DEFAULT_MINIMUM_NET_RR = 1.2
 DEFAULT_MAXIMUM_SPREAD_PERCENT = 0.30
 
 # Maximum permitted price increase above the planned entry.
@@ -50,24 +46,7 @@ class ProfitabilityEstimate:
     rejection_reason: str
 
 
-def estimate_spot_profitability(
-    *,
-    investment_usdt: float,
-    entry_reference_price: float,
-    stop_price: float,
-    target_price: float,
-    bid_price: float,
-    ask_price: float,
-    fee_rate: float = DEFAULT_FEE_RATE,
-    slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
-    minimum_net_profit_usdt: float = DEFAULT_MINIMUM_NET_PROFIT,
-    maximum_loss_usdt: float = DEFAULT_MAXIMUM_LOSS,
-    minimum_net_reward_risk: float = DEFAULT_MINIMUM_NET_RR,
-    maximum_spread_percent: float = DEFAULT_MAXIMUM_SPREAD_PERCENT,
-    maximum_entry_deviation_percent: float = (
-        DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT
-    ),
-) -> ProfitabilityEstimate:
+def estimate_spot_profitability( *, investment_usdt: float, entry_reference_price: float, stop_price: float, target_price: float, bid_price: float, ask_price: float, fee_rate: float = DEFAULT_FEE_RATE, slippage_rate: float = DEFAULT_SLIPPAGE_RATE, minimum_net_profit_usdt: float = DEFAULT_MINIMUM_NET_PROFIT, maximum_loss_usdt: float = DEFAULT_MAXIMUM_LOSS, minimum_net_reward_risk: float = DEFAULT_MINIMUM_NET_RR, maximum_spread_percent: float = DEFAULT_MAXIMUM_SPREAD_PERCENT, maximum_entry_deviation_percent: float = ( DEFAULT_MAXIMUM_ENTRY_DEVIATION_PERCENT ), ) -> ProfitabilityEstimate:
     """Calculate conservative net profitability for a Spot BUY."""
 
     values = {
