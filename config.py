@@ -95,7 +95,7 @@ class Settings:
     database_path: Path = Path("storage/signals.db")
     log_level: str = "INFO"
 
-@classmethod
+    @classmethod
     def from_env(cls) -> "Settings":
         """Load and validate settings from environment variables."""
 
@@ -169,7 +169,7 @@ class Settings:
         settings.validate()
         return settings
 
-@property
+    @property
     def telegram_enabled(self) -> bool:
         """Check whether Telegram credentials are configured."""
 
