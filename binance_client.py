@@ -63,6 +63,21 @@ class BinanceClient:
         "SUSD",
         "USDJ",
         "USD1",
+        "U",
+        "RLUSD",
+        "XUSD",
+        "BFUSD",
+
+        # Fiat currencies and gold-backed tokens
+        "EUR",
+        "GBP",
+        "XAUT",
+        "PAXG",
+
+        # Stock-linked tokens
+        "NVDAB",
+        "SNDKB",
+        "SOXLB",
     }
 
     EXCLUDED_SYMBOLS = {
@@ -78,12 +93,7 @@ class BinanceClient:
         "ETHBEARUSDT",
     }
 
-    def __init__(
-        self,
-        base_url: str = "https://data-api.binance.vision",
-        timeout: float = 10.0,
-        max_retries: int = 3,
-    ) -> None:
+    def __init__( self, base_url: str = "https://data-api.binance.vision", timeout: float = 10.0, max_retries: int = 3, ) -> None:
         parsed = urlparse(base_url)
 
         if parsed.scheme != "https" or not parsed.netloc:
@@ -123,11 +133,7 @@ class BinanceClient:
             if symbol:
                 self._excluded_symbols.add(symbol)
 
-    def _request(
-        self,
-        endpoint: str,
-        params: dict[str, Any] | None = None,
-    ) -> Any:
+    def _request( self, endpoint: str, params: dict[str, Any] | None = None, ) -> Any:
         """Send a public Binance API request with retry handling."""
 
         url = f"{self.base_url}{endpoint}"
@@ -225,16 +231,8 @@ class BinanceClient:
 
         return False
 
-    def get_usdt_symbols(
-        self,
-        limit: int = TOP_SYMBOL_LIMIT,
-        refresh: bool = False,
-    ) -> list[str]:
-        """Return highest-volume eligible Binance Spot USDT pairs.
-
-        Ranking uses 24-hour quoteVolume in USDT. The result is cached for
-        one hour and capped at TOP_SYMBOL_LIMIT symbols.
-        """
+    def get_usdt_symbols( self, limit: int = TOP_SYMBOL_LIMIT, refresh: bool = False, ) -> list[str]:
+        """Return highest-volume eligible Binance Spot USDT pairs. Ranking uses 24-hour quoteVolume in USDT. The result is cached for one hour and capped at TOP_SYMBOL_LIMIT symbols. """
 
         if not 1 <= limit <= 1000:
             raise ValueError("Symbol limit must be between 1 and 1000.")
@@ -325,12 +323,7 @@ class BinanceClient:
 
         return selected[:limit]
 
-    def get_klines(
-        self,
-        symbol: str,
-        interval: str,
-        limit: int = 100,
-    ) -> list:
+    def get_klines( self, symbol: str, interval: str, limit: int = 100, ) -> list:
         """Get klines for an eligible Binance Spot USDT pair."""
 
         allowed_intervals = {"5m", "15m", "1h"}
