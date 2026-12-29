@@ -16,4 +16,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python backtest.py --days 90 --top 30
+      - run: python strategy_lab.py
