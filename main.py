@@ -1,11 +1,4 @@
-"""
-Main application entry point for Binance Spot Signal Scanner.
-
-Version: 1.5.4
-
-Binance Spot USDT BUY-only scanner.
-No futures, margin, or automatic order execution.
-"""
+""" Main application entry point for Binance Spot Signal Scanner. Version: 1.5.4 Binance Spot USDT BUY-only scanner. No futures, margin, or automatic order execution. """
 
 from __future__ import annotations
 
@@ -28,6 +21,7 @@ from indicators import calculate_indicators
 from logger import setup_logger
 from market_data import MarketDataProvider
 from profitability_gate import evaluate_candidate_profitability
+from result_report import build_result_report
 from risk_manager import RiskManager
 from signal_database import SignalDatabase
 from signal_engine import SignalEngine, WatchlistCandidate
@@ -164,12 +158,12 @@ class BinanceSpotScanner:
         self._watchlist_results: list[WatchlistCandidate] = []
         self._enriched_cache: dict[tuple[str, str], Any] = {}
 
-    @staticmethod
+@staticmethod
     def _rejection_outcome(reason: str | None) -> str:
         normalized = str(reason or "").strip()
         return REJECTION_STAT_KEYS.get(normalized, "reject_other")
 
-    @staticmethod
+@staticmethod
     def _record_outcome(stats: dict[str, int], outcome: str) -> None:
         if outcome.startswith("reject_"):
             stats["no_signal"] = stats.get("no_signal", 0) + 1
@@ -177,7 +171,7 @@ class BinanceSpotScanner:
         elif outcome in stats:
             stats[outcome] += 1
 
-    @staticmethod
+@staticmethod
     def _rejection_stats_template() -> dict[str, int]:
         return {key: 0 for key in REJECTION_STAT_KEYS.values()} | {
             "reject_other": 0
@@ -197,13 +191,7 @@ class BinanceSpotScanner:
             return False
         return getattr(telegram, "enabled", False) is not False
 
-    def _send_scan_report(
-        self,
-        stats: dict[str, int],
-        duration_seconds: float,
-        status: str,
-        error_message: str | None = None,
-    ) -> bool:
+    def _send_scan_report( self, stats: dict[str, int], duration_seconds: float, status: str, error_message: str | None = None, ) -> bool:
         telegram = getattr(self, "telegram", None)
         if telegram is None or not self._telegram_is_enabled():
             self.logger.warning("Telegram scan report skipped: Telegram disabled.")
@@ -225,13 +213,8 @@ class BinanceSpotScanner:
             self.logger.exception("Failed to send Telegram scan report.")
             return False
 
-    @staticmethod
-    def _risk_value(
-        risk: Any,
-        primary_name: str,
-        fallback_names: tuple[str, ...] = (),
-        default: float | None = None,
-    ) -> float:
+@staticmethod
+    def _risk_value( risk: Any, primary_name: str, fallback_names: tuple[str, ...] = (), default: float | None = None, ) -> float:
         value = getattr(risk, primary_name, None)
         if value is None:
             for name in fallback_names:
@@ -248,12 +231,8 @@ class BinanceSpotScanner:
             raise ValueError(f"Invalid risk value: {primary_name}")
         return result
 
-    @staticmethod
-    def _database_signal(
-        signal: Any,
-        risk: Any,
-        candle_time: Any,
-    ) -> SimpleNamespace:
+@staticmethod
+    def _database_signal( signal: Any, risk: Any, candle_time: Any, ) -> SimpleNamespace:
         timestamp = candle_time
         if hasattr(timestamp, "to_pydatetime"):
             timestamp = timestamp.to_pydatetime()
@@ -286,7 +265,7 @@ class BinanceSpotScanner:
             setup_type=str(getattr(signal, "setup_type", "UNKNOWN")),
         )
 
-    @staticmethod
+@staticmethod
     def _has_minimum_t1_risk_reward(risk: Any) -> bool:
         try:
             entry = float(risk.entry_price)
@@ -309,12 +288,7 @@ class BinanceSpotScanner:
             return False
 
     def _deliver_candidate(self, candidate: dict[str, Any]) -> str:
-        """Send a BUY only after live net-profitability approval.
-
-        Telegram has no sendMessage idempotency key. If Telegram confirms a
-        send but the DB write fails, report SIGNAL_UNRECORDED and do not retry
-        this candidate during the current scan.
-        """
+        """Send a BUY only after live net-profitability approval. Telegram has no sendMessage idempotency key. If Telegram confirms a send but the DB write fails, report SIGNAL_UNRECORDED and do not retry this candidate during the current scan. """
         detected = candidate["signal"]
         risk = candidate["risk"]
         record = candidate["record"]
@@ -388,7 +362,7 @@ class BinanceSpotScanner:
         )
         return "signal"
 
-    @staticmethod
+@staticmethod
     def _higher_timeframe_for(timeframe: str) -> str | None:
         return {"5m": "15m", "15m": "1h", "1h": None}.get(timeframe)
 
@@ -416,7 +390,7 @@ class BinanceSpotScanner:
         self._enriched_cache[key] = enriched
         return enriched
 
-    @staticmethod
+@staticmethod
     def _to_utc_datetime(value: Any) -> datetime:
         if hasattr(value, "to_pydatetime"):
             value = value.to_pydatetime()
@@ -604,6 +578,14 @@ class BinanceSpotScanner:
 
             self.database.set_last_daily_report_date(report_date)
             self.logger.info("Daily tracker report delivered for %s.", report_date)
+
+            try:
+                message = build_result_report(self.client, summary["records"])
+                if self.telegram.send_message(message) is not True:
+                    self.logger.warning("24h/48h result report not confirmed.")
+            except Exception:
+                self.logger.exception("24h/48h result report failed.")
+
             return True
         except Exception:
             self.logger.exception("Daily tracker report failed.")
@@ -889,10 +871,8 @@ class BinanceSpotScanner:
             return "candidate"
         return self._deliver_candidate(candidate)
 
-    @staticmethod
-    def _candidate_sort_key(
-        candidate: dict[str, Any],
-    ) -> tuple[float, float, float]:
+@staticmethod
+    def _candidate_sort_key( candidate: dict[str, Any], ) -> tuple[float, float, float]:
         signal = candidate["signal"]
         return (
             float(getattr(signal, "score", 0.0)),
@@ -900,11 +880,7 @@ class BinanceSpotScanner:
             float(getattr(signal, "relative_volume", 0.0)),
         )
 
-    def _deliver_ranked_candidates(
-        self,
-        candidates: list[dict[str, Any]],
-        stats: dict[str, int],
-    ) -> set[str]:
+    def _deliver_ranked_candidates( self, candidates: list[dict[str, Any]], stats: dict[str, int], ) -> set[str]:
         """Try lower-ranked timeframes if a better candidate fails profitability."""
         grouped: dict[str, list[dict[str, Any]]] = {}
         for candidate in candidates:
