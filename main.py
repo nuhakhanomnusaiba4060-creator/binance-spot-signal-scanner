@@ -158,12 +158,12 @@ class BinanceSpotScanner:
         self._watchlist_results: list[WatchlistCandidate] = []
         self._enriched_cache: dict[tuple[str, str], Any] = {}
 
-@staticmethod
+    @staticmethod
     def _rejection_outcome(reason: str | None) -> str:
         normalized = str(reason or "").strip()
         return REJECTION_STAT_KEYS.get(normalized, "reject_other")
 
-@staticmethod
+    @staticmethod
     def _record_outcome(stats: dict[str, int], outcome: str) -> None:
         if outcome.startswith("reject_"):
             stats["no_signal"] = stats.get("no_signal", 0) + 1
@@ -171,7 +171,7 @@ class BinanceSpotScanner:
         elif outcome in stats:
             stats[outcome] += 1
 
-@staticmethod
+    @staticmethod
     def _rejection_stats_template() -> dict[str, int]:
         return {key: 0 for key in REJECTION_STAT_KEYS.values()} | {
             "reject_other": 0
@@ -213,7 +213,7 @@ class BinanceSpotScanner:
             self.logger.exception("Failed to send Telegram scan report.")
             return False
 
-@staticmethod
+    @staticmethod
     def _risk_value( risk: Any, primary_name: str, fallback_names: tuple[str, ...] = (), default: float | None = None, ) -> float:
         value = getattr(risk, primary_name, None)
         if value is None:
@@ -231,7 +231,7 @@ class BinanceSpotScanner:
             raise ValueError(f"Invalid risk value: {primary_name}")
         return result
 
-@staticmethod
+    @staticmethod
     def _database_signal( signal: Any, risk: Any, candle_time: Any, ) -> SimpleNamespace:
         timestamp = candle_time
         if hasattr(timestamp, "to_pydatetime"):
@@ -265,7 +265,7 @@ class BinanceSpotScanner:
             setup_type=str(getattr(signal, "setup_type", "UNKNOWN")),
         )
 
-@staticmethod
+    @staticmethod
     def _has_minimum_t1_risk_reward(risk: Any) -> bool:
         try:
             entry = float(risk.entry_price)
@@ -362,7 +362,7 @@ class BinanceSpotScanner:
         )
         return "signal"
 
-@staticmethod
+    @staticmethod
     def _higher_timeframe_for(timeframe: str) -> str | None:
         return {"5m": "15m", "15m": "1h", "1h": None}.get(timeframe)
 
@@ -390,7 +390,7 @@ class BinanceSpotScanner:
         self._enriched_cache[key] = enriched
         return enriched
 
-@staticmethod
+    @staticmethod
     def _to_utc_datetime(value: Any) -> datetime:
         if hasattr(value, "to_pydatetime"):
             value = value.to_pydatetime()
@@ -871,7 +871,7 @@ class BinanceSpotScanner:
             return "candidate"
         return self._deliver_candidate(candidate)
 
-@staticmethod
+    @staticmethod
     def _candidate_sort_key( candidate: dict[str, Any], ) -> tuple[float, float, float]:
         signal = candidate["signal"]
         return (
